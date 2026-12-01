@@ -59,6 +59,11 @@ impl RowBridgeApp {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("RowBridge"),
             )
+            .child(chip(
+                format!("v{}", env!("CARGO_PKG_VERSION")),
+                muted,
+                seg_bg,
+            ))
             .child(div().text_xs().text_color(muted).child("MySQL 数据同步"));
 
         if self.is_same_physical_db(cx) {
