@@ -331,6 +331,10 @@ fn stdio_reads_sqlite_task_history_and_logs() {
         "task_hist_001"
     );
     assert_eq!(
+        r1["result"]["structuredContent"]["tasks"][0]["trigger_source"],
+        "ui"
+    );
+    assert_eq!(
         r1["result"]["structuredContent"]["tasks"][0]["total_rows"],
         420
     );
@@ -339,6 +343,7 @@ fn stdio_reads_sqlite_task_history_and_logs() {
     assert_eq!(r2["result"]["isError"], false);
     let task = &r2["result"]["structuredContent"]["task"];
     assert_eq!(task["status"], "done");
+    assert_eq!(task["trigger_source"], "ui");
     assert_eq!(task["source_schema"], "shop_src");
     assert_eq!(task["target_schema"], "shop_dst");
     assert_eq!(task["logs"][0]["table"], "orders");

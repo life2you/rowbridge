@@ -102,6 +102,9 @@ impl RowBridgeApp {
             nav = nav.child(
                 button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.view = tab;
+                    if tab == Tab::Active {
+                        this.sync_external_tasks();
+                    }
                     cx.notify();
                 })),
             );
@@ -692,11 +695,17 @@ impl RowBridgeApp {
                         .hover(move |s| s.bg(list_hover))
                 };
 
-                // 顶行：库名与状态胶囊
+                let source_color = match t.trigger_source {
+                    TaskTriggerSource::Mcp => cx.theme().info,
+                    TaskTriggerSource::Cli => warning,
+                    TaskTriggerSource::Ui => muted,
+                };
+
+                // 顶行：库名、触发来源（MCP / 界面）与状态胶囊
                 let top_line = h_flex()
                     .justify_between()
                     .items_center()
-                    .gap_2()
+                    .gap_1p5()
                     .child(
                         div()
                             .flex_1()
@@ -706,6 +715,11 @@ impl RowBridgeApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(t.name.clone()),
                     )
+                    .child(chip(
+                        t.trigger_source.short_label(),
+                        source_color,
+                        card_bg,
+                    ))
                     .child(chip(status_text, status_color, card_bg));
 
                 // 第二行：数据源 → 数据源
@@ -787,6 +801,16 @@ impl RowBridgeApp {
             .child(
                 card_head("任务列表", IconName::LayoutDashboard, muted, border)
                     .child(div().flex_1())
+                    .child(
+                        Button::new("tasks-refresh")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::RefreshCw)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sync_external_tasks();
+                                cx.notify();
+                            })),
+                    )
                     .child(chip(format!("{} 个", self.tasks.len()), muted, accent)),
             )
             .child(
@@ -815,77 +839,98 @@ impl RowBridgeApp {
                 TaskStatus::Failed => (danger, "失败"),
             };
 
+            let source_color = match task.trigger_source {
+                TaskTriggerSource::Mcp => cx.theme().info,
+                TaskTriggerSource::Cli => warning,
+                TaskTriggerSource::Ui => muted,
+            };
+
             let mut head = card_head(&task.name, IconName::Replace, muted, border);
+            head = head.child(chip(
+                task.trigger_source.detail_label(),
+                source_color,
+                accent,
+            ));
             head = head.child(chip(status_text, status_color, accent));
             head = head.child(div().flex_1());
 
-            // 控制操作按钮
-            match task.status {
-                TaskStatus::Running => {
-                    let tid = task_id.clone();
-                    head = head.child(
-                        Button::new("task-pause")
-                            .xsmall()
-                            .outline()
-                            .icon(IconName::Pause)
-                            .label("暂停")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.pause_task(&tid);
-                                cx.notify();
-                            })),
-                    );
-                    let tid2 = task_id.clone();
-                    head = head.child(
-                        Button::new("task-cancel")
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::Close)
-                            .label("取消")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.cancel_task(&tid2);
-                                cx.notify();
-                            })),
-                    );
-                }
-                TaskStatus::Paused => {
-                    let tid = task_id.clone();
-                    head = head.child(
-                        Button::new("task-resume")
-                            .xsmall()
-                            .primary()
-                            .icon(IconName::Play)
-                            .label("继续")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.resume_task(&tid);
-                                cx.notify();
-                            })),
-                    );
-                    let tid2 = task_id.clone();
-                    head = head.child(
-                        Button::new("task-cancel-paused")
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::Close)
-                            .label("取消")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.cancel_task(&tid2);
-                                cx.notify();
-                            })),
-                    );
-                }
-                _ => {
-                    let tid = task_id.clone();
-                    head = head.child(
-                        Button::new("task-remove")
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::Delete)
-                            .label("删除记录")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.remove_task(&tid);
-                                cx.notify();
-                            })),
-                    );
+            // 控制操作按钮：仅当前界面本地发起的活跃任务支持直接暂停/继续/取消；
+            // 外部进程（如 MCP）执行中的任务以只读提示替代，避免按钮无效。
+            if task.is_external && task.is_active() {
+                let exec_hint = match task.trigger_source {
+                    TaskTriggerSource::Mcp => "由 MCP 进程执行",
+                    TaskTriggerSource::Cli => "由 CLI 进程执行",
+                    TaskTriggerSource::Ui => "由外部进程执行",
+                };
+                head = head.child(chip(exec_hint, source_color, accent));
+            } else {
+                match task.status {
+                    TaskStatus::Running => {
+                        let tid = task_id.clone();
+                        head = head.child(
+                            Button::new("task-pause")
+                                .xsmall()
+                                .outline()
+                                .icon(IconName::Pause)
+                                .label("暂停")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.pause_task(&tid);
+                                    cx.notify();
+                                })),
+                        );
+                        let tid2 = task_id.clone();
+                        head = head.child(
+                            Button::new("task-cancel")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Close)
+                                .label("取消")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cancel_task(&tid2);
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    TaskStatus::Paused => {
+                        let tid = task_id.clone();
+                        head = head.child(
+                            Button::new("task-resume")
+                                .xsmall()
+                                .primary()
+                                .icon(IconName::Play)
+                                .label("继续")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.resume_task(&tid);
+                                    cx.notify();
+                                })),
+                        );
+                        let tid2 = task_id.clone();
+                        head = head.child(
+                            Button::new("task-cancel-paused")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Close)
+                                .label("取消")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cancel_task(&tid2);
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    _ => {
+                        let tid = task_id.clone();
+                        head = head.child(
+                            Button::new("task-remove")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Delete)
+                                .label("删除记录")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_task(&tid);
+                                    cx.notify();
+                                })),
+                        );
+                    }
                 }
             }
 

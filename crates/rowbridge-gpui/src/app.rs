@@ -214,6 +214,23 @@ impl RowBridgeApp {
             }
         }
 
+        // 后台周期性从 SQLite 同步外部任务（如 MCP Server 发起的任务），
+        // 无需重启应用即可在「进行中」界面实时看到 MCP 任务的来源、状态与日志。
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(2))
+                .await;
+            let keep_alive = this.update(cx, |this, cx| {
+                if this.sync_external_tasks() {
+                    cx.notify();
+                }
+            });
+            if keep_alive.is_err() {
+                break;
+            }
+        })
+        .detach();
+
         app
     }
 
@@ -1370,10 +1387,14 @@ impl RowBridgeApp {
 
         let store_src = format!("{src_ep}/{src_schema}");
         let store_dst = format!("{dst_ep}/{dst_schema}");
+        let started_at_ms = now_ms();
         let task = SyncTask {
             id: task_id.clone(),
             name: task_name,
             created_at,
+            started_at_ms,
+            trigger_source: TaskTriggerSource::Ui,
+            is_external: false,
             src_name,
             dst_name,
             src_ep,
@@ -1391,8 +1412,15 @@ impl RowBridgeApp {
 
         self.tasks.insert(0, task);
         self.selected_task_id = Some(task_id.clone());
-        store::record_task_start(&task_id, &store_src, &store_dst, "running", now_ms())
-            .unwrap_or_else(|e| eprintln!("[store] 任务落库失败：{e}"));
+        store::record_task_start_with_source(
+            &task_id,
+            &store_src,
+            &store_dst,
+            "running",
+            started_at_ms,
+            "ui",
+        )
+        .unwrap_or_else(|e| eprintln!("[store] 任务落库失败：{e}"));
 
         let handle = ops::start_sync(cfg, report.clone(), cancel, pause);
         self.status = Some((true, "已加入同步任务，可继续添加".into()));
@@ -1801,21 +1829,32 @@ impl RowBridgeApp {
         let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) else {
             return;
         };
-        if !task.logs.is_empty() || task.is_active() {
+        if !task.is_external && (!task.logs.is_empty() || task.is_active()) {
             return;
         }
         match store::task_logs(id, 500) {
             Ok(rows) => {
                 task.logs = rows
                     .into_iter()
-                    .map(|r| TaskLogEntry {
-                        time: chrono::DateTime::from_timestamp(r.ts / 1000, 0)
-                            .map(|t| t.format("%H:%M:%S").to_string())
-                            .unwrap_or_default()
-                            .into(),
-                        level: r.level.into(),
-                        table: r.table_name,
-                        message: r.message.into(),
+                    .map(|r| {
+                        let secs = if r.ts > 1_000_000_000_000 {
+                            r.ts / 1000
+                        } else {
+                            r.ts
+                        };
+                        TaskLogEntry {
+                            time: chrono::DateTime::from_timestamp(secs, 0)
+                                .map(|t| {
+                                    t.with_timezone(&chrono::Local)
+                                        .format("%H:%M:%S")
+                                        .to_string()
+                                })
+                                .unwrap_or_default()
+                                .into(),
+                            level: r.level.into(),
+                            table: r.table_name,
+                            message: r.message.into(),
+                        }
                     })
                     .collect();
             }
@@ -1828,25 +1867,41 @@ impl RowBridgeApp {
     /// 启动时从 SQLite 恢复历史任务（只做展示，不带运行时控制）。
     pub(crate) fn load_history_tasks() -> Vec<SyncTask> {
         match store::recent_tasks(100) {
-            Ok(rows) => rows
-                .into_iter()
-                .map(|r| {
-                    SyncTask::from_history(
-                        r.id,
-                        r.src,
-                        r.dst,
-                        &r.status,
-                        r.total_rows,
-                        r.started_at,
-                        r.error,
-                    )
-                })
-                .collect(),
+            Ok(rows) => rows.into_iter().map(SyncTask::from_summary).collect(),
             Err(e) => {
                 eprintln!("[store] 加载历史任务失败：{e}");
                 Vec::new()
             }
         }
+    }
+
+    /// 增量同步 SQLite 中的外部任务（例如 MCP 进程新发起/正在执行/刚结束的任务）。
+    /// 不覆盖当前窗口本地正在控制的任务，仅在数据变化时返回 `true`。
+    pub(crate) fn sync_external_tasks(&mut self) -> bool {
+        let Ok(rows) = store::recent_tasks(100) else {
+            return false;
+        };
+        let mut changed = false;
+        let mut inserted_any = false;
+
+        for row in rows {
+            if let Some(existing) = self.tasks.iter_mut().find(|t| t.id == row.id) {
+                if existing.is_external && existing.update_from_summary(&row) {
+                    changed = true;
+                }
+            } else {
+                self.tasks.push(SyncTask::from_summary(row));
+                changed = true;
+                inserted_any = true;
+            }
+        }
+
+        if inserted_any {
+            self.tasks
+                .sort_by_key(|t| std::cmp::Reverse(t.started_at_ms));
+        }
+
+        changed
     }
 
     pub(crate) fn reset_batch(&mut self) {

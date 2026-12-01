@@ -24,6 +24,8 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - uses: Swatinem/rust-cache@v2
+
       - name: 版本一致性校验
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"

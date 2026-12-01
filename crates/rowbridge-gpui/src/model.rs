@@ -477,12 +477,51 @@ pub struct TaskLogEntry {
     pub message: SharedString,
 }
 
+/// 任务触发来源：区分界面手动发起与 MCP / CLI 外部触发。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskTriggerSource {
+    Ui,
+    Mcp,
+    Cli,
+}
+
+impl TaskTriggerSource {
+    pub fn from_store_key(key: &str, task_id: &str) -> Self {
+        match rowbridge_core::store::normalize_trigger_source(Some(key), task_id).as_str() {
+            "mcp" => Self::Mcp,
+            "cli" => Self::Cli,
+            _ => Self::Ui,
+        }
+    }
+
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::Ui => "界面",
+            Self::Mcp => "MCP",
+            Self::Cli => "CLI",
+        }
+    }
+
+    pub fn detail_label(&self) -> &'static str {
+        match self {
+            Self::Ui => "界面触发",
+            Self::Mcp => "MCP 触发",
+            Self::Cli => "CLI 触发",
+        }
+    }
+}
+
 /// 同步任务对象。
 #[derive(Clone)]
 pub struct SyncTask {
     pub id: String,
     pub name: String,
     pub created_at: String,
+    pub started_at_ms: i64,
+    /// 触发来源（界面 / MCP / CLI）
+    pub trigger_source: TaskTriggerSource,
+    /// 是否为外部进程或历史库加载的任务（非本窗口本地控制，不能用本地令牌暂停/取消）
+    pub is_external: bool,
     /// 源数据源展示名（如「生产只读」）
     pub src_name: String,
     /// 目标数据源展示名
@@ -502,53 +541,41 @@ pub struct SyncTask {
     pub error: Option<String>,
 }
 
+fn format_local_hms(ts: i64) -> String {
+    let secs = if ts > 1_000_000_000_000 { ts / 1000 } else { ts };
+    chrono::DateTime::from_timestamp(secs, 0)
+        .map(|t| t.with_timezone(&chrono::Local).format("%H:%M:%S").to_string())
+        .unwrap_or_default()
+}
+
 impl SyncTask {
-    /// 从 SQLite 历史恢复的任务卡片（进度/日志默认空，选中时再按需拉日志）。
-    pub fn from_history(
-        id: String,
-        src: String,
-        dst: String,
-        status: &str,
-        _total_rows: u64,
-        started_at: i64,
-        error: Option<String>,
-    ) -> SyncTask {
-        let created_at = chrono::DateTime::from_timestamp(started_at, 0)
-            .map(|t| t.format("%H:%M:%S").to_string())
-            .unwrap_or_default();
+    /// 从 SQLite 历史/外部任务摘要构建展示卡片。
+    pub fn from_summary(r: rowbridge_core::store::TaskSummary) -> SyncTask {
+        let created_at = format_local_hms(r.started_at);
+        let trigger_source = TaskTriggerSource::from_store_key(&r.trigger_source, &r.id);
+        let status = TaskStatus::from_store_key(&r.status);
         // 历史格式是「实例/库」两个字段，展示名与地址只能取到实例部分。
-        let src_name = src.clone();
-        let dst_name = dst.clone();
-        let (src_ep, src_schema) = split_endpoint(&src);
-        let (dst_ep, dst_schema) = split_endpoint(&dst);
-        // 历史日志直接带上：任务卡片在左侧点开就能看到上次的日志
-        let logs = rowbridge_core::store::task_logs(&id, 500)
+        let src_name = r.src.clone();
+        let dst_name = r.dst.clone();
+        let (src_ep, src_schema) = split_endpoint(&r.src);
+        let (dst_ep, dst_schema) = split_endpoint(&r.dst);
+        let logs = rowbridge_core::store::task_logs(&r.id, 500)
             .unwrap_or_default()
             .into_iter()
-            .map(|r| TaskLogEntry {
-                time: chrono::DateTime::from_timestamp(r.ts / 1000, 0)
-                    .map(|t| t.format("%H:%M:%S").to_string())
-                    .unwrap_or_default()
-                    .into(),
-                level: r.level.into(),
-                table: r.table_name,
-                message: r.message.into(),
+            .map(|l| TaskLogEntry {
+                time: format_local_hms(l.ts).into(),
+                level: l.level.into(),
+                table: l.table_name,
+                message: l.message.into(),
             })
             .collect();
-        // 历史库里没有逐表进度，只有总行数：合成一条伪表进度，
-        // 让卡片展示「x/y 行 · 1/1 表」而不是误导性的 0/0。
-        let mut progress = HashMap::new();
-        let mut tables = Vec::new();
-        if _total_rows > 0 {
-            let mut p = TableProgress::pending(_total_rows);
-            p.rows = _total_rows;
-            p.status = "done";
-            progress.insert("（全部表）".to_string(), p);
-            tables.push("（全部表）".to_string());
-        }
+        let (tables, progress) = build_external_progress(r.total_rows, status);
         SyncTask {
             name: format!("{src_schema} → {dst_schema}"),
             created_at,
+            started_at_ms: r.started_at,
+            trigger_source,
+            is_external: true,
             src_name,
             dst_name,
             src_ep: src_ep.to_string(),
@@ -556,15 +583,76 @@ impl SyncTask {
             src_schema: src_schema.to_string(),
             dst_schema: dst_schema.to_string(),
             tables,
-            status: TaskStatus::from_store_key(status),
+            status,
             cancel: CancellationToken::new(),
             pause: rowbridge_core::engine::PauseController::new(),
             progress,
             logs,
-            error,
-            id,
+            error: r.error,
+            id: r.id,
         }
     }
+
+    /// 用 SQLite 中最新摘要更新外部任务（例如 MCP 正在后台同步中的实时进度与日志）。
+    /// 返回是否发生了变化。
+    pub fn update_from_summary(&mut self, r: &rowbridge_core::store::TaskSummary) -> bool {
+        let next_status = TaskStatus::from_store_key(&r.status);
+        let next_source = TaskTriggerSource::from_store_key(&r.trigger_source, &r.id);
+        let prev_done = self.total_done();
+        let mut changed = self.status != next_status
+            || self.trigger_source != next_source
+            || prev_done != r.total_rows
+            || self.error != r.error;
+
+        self.status = next_status;
+        self.trigger_source = next_source;
+        self.error = r.error.clone();
+
+        if changed {
+            let (tables, progress) = build_external_progress(r.total_rows, next_status);
+            self.tables = tables;
+            self.progress = progress;
+        }
+
+        // 外部运行中的任务或状态发生变化的任务同步拉取最新日志
+        if next_status.is_active() || changed || self.logs.is_empty() {
+            if let Ok(rows) = rowbridge_core::store::task_logs(&self.id, 500) {
+                if rows.len() != self.logs.len() {
+                    self.logs = rows
+                        .into_iter()
+                        .map(|l| TaskLogEntry {
+                            time: format_local_hms(l.ts).into(),
+                            level: l.level.into(),
+                            table: l.table_name,
+                            message: l.message.into(),
+                        })
+                        .collect();
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+}
+
+fn build_external_progress(
+    total_rows: u64,
+    status: TaskStatus,
+) -> (Vec<String>, HashMap<String, TableProgress>) {
+    let mut progress = HashMap::new();
+    let mut tables = Vec::new();
+    if total_rows > 0 || status.is_active() {
+        let mut p = TableProgress::pending(total_rows);
+        p.rows = total_rows;
+        p.status = match status {
+            TaskStatus::Running | TaskStatus::Paused => "running",
+            TaskStatus::Failed => "failed",
+            TaskStatus::Completed | TaskStatus::Cancelled => "done",
+        };
+        progress.insert("（全部表）".to_string(), p);
+        tables.push("（全部表）".to_string());
+    }
+    (tables, progress)
 }
 
 /// 拆「host:port/schema」。

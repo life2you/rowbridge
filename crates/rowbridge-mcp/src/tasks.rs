@@ -116,6 +116,7 @@ pub struct TaskLogSnapshot {
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskSnapshot {
     pub task_id: String,
+    pub trigger_source: String,
     pub status: String,
     pub source: String,
     pub target: String,
@@ -141,6 +142,7 @@ pub struct TaskSnapshot {
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskListItem {
     pub task_id: String,
+    pub trigger_source: String,
     pub status: String,
     pub source: String,
     pub target: String,
@@ -415,6 +417,7 @@ impl ManagedTask {
         };
         TaskSnapshot {
             task_id: self.id.clone(),
+            trigger_source: "mcp".into(),
             status: st.status.clone(),
             source: self.source.clone(),
             target: self.target.clone(),
@@ -450,6 +453,7 @@ impl ManagedTask {
         };
         TaskListItem {
             task_id: self.id.clone(),
+            trigger_source: "mcp".into(),
             status: st.status.clone(),
             source: format!("{}/{}", self.source, self.source_schema),
             target: format!("{}/{}", self.target, self.target_schema),
@@ -546,7 +550,14 @@ impl TaskManager {
 
         let store_src = format!("{source_endpoint}/{source_schema}");
         let store_dst = format!("{target_endpoint}/{target_schema}");
-        let _ = store::record_task_start(&task_id, &store_src, &store_dst, "running", started_at_ms);
+        let _ = store::record_task_start_with_source(
+            &task_id,
+            &store_src,
+            &store_dst,
+            "running",
+            started_at_ms,
+            "mcp",
+        );
 
         let task_handle = Arc::clone(&managed);
         tokio::spawn(async move {
@@ -559,21 +570,47 @@ impl TaskManager {
                 let mut last_progress_push = Instant::now()
                     .checked_sub(Duration::from_secs(1))
                     .unwrap_or_else(Instant::now);
+                let mut last_store_flush = Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .unwrap_or_else(Instant::now);
                 while let Some(ev) = rx.recv().await {
                     let is_batch =
                         matches!(ev, Event::BatchDone { .. } | Event::ShardBatchDone { .. });
-                    let (synced, planned, summary_msg) = {
+                    let (status, synced, planned, done_tables, failed_tables, summary_msg) = {
                         let mut st = consumer_task.state.write().unwrap();
                         st.apply_event(&consumer_task.id, &ev);
                         let done_tables = st.tables.iter().filter(|t| t.status == "done").count();
+                        let failed_tables =
+                            st.tables.iter().filter(|t| t.status == "failed").count();
                         let total_tables = st.tables.len();
                         let synced = st.synced_rows();
                         let planned = st.total_planned_rows;
                         let msg = format!(
                             "已同步 {synced} 行（已完成 {done_tables}/{total_tables} 表）"
                         );
-                        (synced, planned, msg)
+                        (
+                            st.status.clone(),
+                            synced,
+                            planned,
+                            done_tables,
+                            failed_tables,
+                            msg,
+                        )
                     };
+
+                    // 节流刷新 SQLite 进度，供开着的 RowBridge.app「进行中」页面实时展示 MCP 任务进度
+                    if !is_batch || last_store_flush.elapsed() >= Duration::from_millis(500) {
+                        last_store_flush = Instant::now();
+                        let elapsed = consumer_task.started_instant.elapsed().as_millis() as u64;
+                        let _ = store::record_task_progress(
+                            &consumer_task.id,
+                            &status,
+                            synced,
+                            done_tables,
+                            failed_tables,
+                            elapsed,
+                        );
+                    }
 
                     if let Some(reporter) = &consumer_progress {
                         let should_push = !is_batch
@@ -701,6 +738,7 @@ impl TaskManager {
                 }
                 items.push(TaskListItem {
                     task_id: r.id,
+                    trigger_source: r.trigger_source,
                     status: r.status,
                     source: r.src,
                     target: r.dst,
@@ -760,6 +798,7 @@ impl TaskManager {
 
         Ok(TaskSnapshot {
             task_id: found.id,
+            trigger_source: found.trigger_source,
             status: found.status,
             source: src_ep.to_string(),
             target: dst_ep.to_string(),
@@ -804,6 +843,13 @@ impl TaskManager {
                     let msg = "已通过 MCP 暂停任务".to_string();
                     st.push_log(ts, "info", None, msg.clone());
                     let _ = store::append_log(task_id, ts, "info", None, &msg);
+                    let synced = st.synced_rows();
+                    let done = st.tables.iter().filter(|t| t.status == "done").count();
+                    let failed = st.tables.iter().filter(|t| t.status == "failed").count();
+                    let elapsed = task.started_instant.elapsed().as_millis() as u64;
+                    let _ = store::record_task_progress(
+                        task_id, "paused", synced, done, failed, elapsed,
+                    );
                 }
                 "resume" => {
                     task.pause.resume();
@@ -811,6 +857,13 @@ impl TaskManager {
                     let msg = "已通过 MCP 恢复任务".to_string();
                     st.push_log(ts, "info", None, msg.clone());
                     let _ = store::append_log(task_id, ts, "info", None, &msg);
+                    let synced = st.synced_rows();
+                    let done = st.tables.iter().filter(|t| t.status == "done").count();
+                    let failed = st.tables.iter().filter(|t| t.status == "failed").count();
+                    let elapsed = task.started_instant.elapsed().as_millis() as u64;
+                    let _ = store::record_task_progress(
+                        task_id, "running", synced, done, failed, elapsed,
+                    );
                 }
                 "cancel" => {
                     task.cancel.cancel();
