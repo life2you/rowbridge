@@ -192,6 +192,33 @@ cargo build -p rowbridge-core --bins
 ./target/debug/rowbridge-cli ... sync --from db_a --to db_b --table big --cursor resume
 ```
 
+### MCP Server（供 AI Agent 调用）
+
+项目内置独立的 MCP stdio 服务端 `rowbridge-mcp`（位于 `crates/rowbridge-mcp`），可供 Antigravity、Claude Code、Claude Desktop、Cursor 等 Agent 客户端直接调用数据源探测、只读预检、表结构同步、分批数据同步及后台任务管控。
+
+```bash
+# 构建 MCP Server
+cargo build -p rowbridge-mcp --release
+
+# 随 .app 一起打包时也会自动产出到 RowBridge.app/Contents/MacOS/rowbridge-mcp
+./scripts/bundle-gpui.sh --release --install
+```
+
+MCP 客户端配置示例（推荐开启 `--saved-connections-only` 与 `--disable-truncate`）：
+
+```json
+{
+  "mcpServers": {
+    "rowbridge": {
+      "command": "/Applications/RowBridge.app/Contents/MacOS/rowbridge-mcp",
+      "args": ["--saved-connections-only", "--disable-truncate"]
+    }
+  }
+}
+```
+
+完整工具清单、安全参数与逐表配置示例见 [docs/MCP.md](docs/MCP.md)。
+
 ### 测试
 
 ```bash

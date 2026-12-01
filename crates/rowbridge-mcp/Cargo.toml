@@ -1,0 +1,19 @@
+[package]
+name = "rowbridge-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MCP (Model Context Protocol) stdio server for RowBridge MySQL sync engine"
+
+[[bin]]
+name = "rowbridge-mcp"
+path = "src/main.rs"
+
+[dependencies]
+rowbridge-core = { path = "../rowbridge-core" }
+mysql_async.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap = { version = "4", features = ["derive", "env"] }

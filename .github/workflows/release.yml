@@ -37,7 +37,9 @@ jobs:
           done
 
       - name: 测试
-        run: cargo test -p rowbridge-core --all-targets
+        run: |
+          cargo test -p rowbridge-core --all-targets
+          cargo test -p rowbridge-mcp --all-targets
 
       # 发布的是原生的 GPUI 界面（crates/rowbridge-gpui），不再构建 Tauri/WebView 版本。
       - name: 构建原生应用

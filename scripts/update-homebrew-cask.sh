@@ -118,6 +118,7 @@ cask "rowbridge" do
   depends_on arch: :arm64
 
   app "RowBridge.app"
+  binary "#{appdir}/RowBridge.app/Contents/MacOS/rowbridge-mcp"
 
   postflight do
     system_command "xattr",
@@ -132,6 +133,8 @@ cask "rowbridge" do
 
     默认连接 localhost:3306。建议先用测试库验证：
       源 127.0.0.1:3307  目标 127.0.0.1:3308
+
+    已同时安装 MCP Server 命令 rowbridge-mcp（stdio），可在 Claude/Cursor/Antigravity 等 Agent 客户端中直接配置调用。
   EOS
 
   zap trash: [

@@ -14,7 +14,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: 单元测试
-        run: cargo test -p rowbridge-core --lib
+        run: |
+          cargo test -p rowbridge-core --lib
+          cargo test -p rowbridge-mcp
 
       # GitHub 的 macOS runner 没有 Docker，端到端测试跑不了。
       # 它在本地和自托管环境上跑：./tests/e2e/run.sh

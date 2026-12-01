@@ -6803,6 +6803,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rowbridge-mcp"
+version = "0.7.5"
+dependencies = [
+ "clap",
+ "mysql_async",
+ "rowbridge-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "roxmltree"
 version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
