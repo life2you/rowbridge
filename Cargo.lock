@@ -6753,7 +6753,7 @@ dependencies = [
 
 [[package]]
 name = "rowbridge"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "mysql_async",
  "rowbridge-core",
@@ -6770,7 +6770,7 @@ dependencies = [
 
 [[package]]
 name = "rowbridge-core"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "clap",
  "futures-util",
@@ -6786,7 +6786,7 @@ dependencies = [
 
 [[package]]
 name = "rowbridge-gpui"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "chrono",
  "gpui-kit",
@@ -6804,7 +6804,7 @@ dependencies = [
 
 [[package]]
 name = "rowbridge-mcp"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "clap",
  "mysql_async",
