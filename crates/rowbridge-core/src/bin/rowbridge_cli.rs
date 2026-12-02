@@ -3,9 +3,16 @@
 //! 引擎可以脱离 UI 单独跑，支持命令行人机交互，
 //! 也支持通过 --json 供脚本或调用方结构化解析。
 
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
 use clap::{Parser, Subcommand};
 use rowbridge_core::config::{ConnConfig, CursorStart, TableTaskConfig, TaskConfig, TaskOptions};
-use rowbridge_core::engine::{self, Event, EventSink};
+use rowbridge_core::engine::{self, Event, EventSink, PauseController};
+use rowbridge_core::store::{
+    self, ResumeTaskConfig, StoreShardProgress, StoreTableProgress, TaskStartMeta,
+};
+use rowbridge_core::verify::{self, VerifyTableSpec};
 use rowbridge_core::{connections, introspect, preflight};
 use tokio_util::sync::CancellationToken;
 
@@ -100,6 +107,15 @@ enum Cmd {
         /// 附加字段过滤条件（SQL WHERE 表达式，如 `status = 1 AND deleted_at IS NULL`）
         #[arg(long)]
         filter: Option<String>,
+        /// 快捷抽样：仅同步按主键倒序的最新 N 条记录
+        #[arg(long)]
+        latest_rows: Option<u64>,
+        /// 生产保护限速：每表吞吐上限（行/秒）
+        #[arg(long)]
+        max_rows_per_sec: Option<u64>,
+        /// 生产保护限速：每批写入后休眠毫秒数
+        #[arg(long, default_value_t = 0)]
+        batch_delay_ms: u64,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -108,6 +124,23 @@ enum Cmd {
         disable_foreign_key_checks: bool,
         #[arg(long)]
         relax_sql_mode: bool,
+    },
+    /// 同步后只读一致性验收（比对行数、MIN/MAX 主键与头尾抽样行）
+    Verify {
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long = "table", required = true)]
+        tables: Vec<String>,
+        #[arg(long)]
+        start_id: Option<String>,
+        #[arg(long)]
+        end_id: Option<String>,
+        #[arg(long)]
+        filter: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        sample_size: usize,
     },
 }
 
@@ -122,6 +155,20 @@ fn conn(host: &str, port: u16, user: &str, pass: &str, schema: Option<String>) -
     }
 }
 
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+struct CliConnMeta {
+    config: ConnConfig,
+    saved_id: Option<String>,
+    name: String,
+    readonly: bool,
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
@@ -133,42 +180,70 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string_pretty(&summaries)?);
         } else {
             for c in conns {
+                let ro = if c.readonly { " [只读]" } else { "" };
                 println!(
-                    "{}\t{}\t{}:{}\t{}",
-                    c.id, c.name, c.host, c.port, c.username
+                    "{}\t{}{}\t{}:{}\t{}",
+                    c.id, c.name, ro, c.host, c.port, c.username
                 );
             }
         }
         return Ok(());
     }
 
-    let src = if let Some(name) = &cli.src_conn {
-        connections::find(name)
-            .ok_or_else(|| format!("未找到名为 '{name}' 的源数据源配置"))?
-            .to_conn_config(None)
+    let src_meta = if let Some(name) = &cli.src_conn {
+        let saved = connections::find(name)
+            .ok_or_else(|| format!("未找到名为 '{name}' 的源数据源配置"))?;
+        CliConnMeta {
+            config: saved.to_conn_config(None),
+            saved_id: Some(saved.id),
+            name: saved.name,
+            readonly: saved.readonly,
+        }
     } else {
-        conn(
+        let cfg = conn(
             &cli.src_host,
             cli.src_port,
             &cli.src_user,
             &cli.src_pass,
             None,
-        )
+        );
+        let name = format!("{}:{}", cfg.host, cfg.port);
+        CliConnMeta {
+            config: cfg,
+            saved_id: None,
+            name,
+            readonly: false,
+        }
     };
 
-    let dst = if let Some(name) = &cli.dst_conn {
-        connections::find(name)
-            .ok_or_else(|| format!("未找到名为 '{name}' 的目标数据源配置"))?
-            .to_conn_config(None)
+    let dst_meta = if let Some(name) = &cli.dst_conn {
+        let saved = connections::find(name)
+            .ok_or_else(|| format!("未找到名为 '{name}' 的目标数据源配置"))?;
+        CliConnMeta {
+            config: saved.to_conn_config(None),
+            saved_id: Some(saved.id),
+            name: saved.name,
+            readonly: saved.readonly,
+        }
     } else {
-        conn(
+        let cfg = conn(
             &cli.dst_host,
             cli.dst_port,
             &cli.dst_user,
             &cli.dst_pass,
             None,
-        )
+        );
+        let name = format!("{}:{}", cfg.host, cfg.port);
+        CliConnMeta {
+            config: cfg,
+            saved_id: None,
+            name,
+            readonly: false,
+        }
     };
+
+    let src = src_meta.config.clone();
+    let dst = dst_meta.config.clone();
 
     match cli.cmd {
         Cmd::Connections => unreachable!(),
@@ -247,25 +322,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Cmd::Schema { from, to, tables } => {
+            if dst_meta.readonly {
+                return Err(format!(
+                    "目标数据源 '{}' 已开启只读保护 (readonly=true)，禁止写入",
+                    dst_meta.name
+                )
+                .into());
+            }
             let tasks: Vec<TableTaskConfig> = tables
                 .iter()
                 .map(|t| TableTaskConfig {
                     table: t.clone(),
                     src_schema: from.clone(),
                     dst_schema: to.clone(),
-                    dst_table: None,
-                    columns: Vec::new(),
-                    cursor_start: None,
-                    start_id: None,
-                    end_id: None,
-                    truncate_target: None,
-                    create_table: None,
-                    continue_on_error: None,
-                    strip_auto_increment: None,
-                    strip_foreign_keys: None,
-                    map_collation: None,
-                    filter: None,
-                    table_parallelism: None,
+                    ..Default::default()
                 })
                 .collect();
             let options = TaskOptions::default();
@@ -304,6 +374,56 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("  [-] 失败: {err}");
                 }
             }
+            if !res.errors.is_empty() {
+                std::process::exit(1);
+            }
+        }
+        Cmd::Verify {
+            from,
+            to,
+            tables,
+            start_id,
+            end_id,
+            filter,
+            sample_size,
+        } => {
+            let specs: Vec<VerifyTableSpec> = tables
+                .iter()
+                .map(|t| VerifyTableSpec {
+                    src_schema: from.clone(),
+                    table: t.clone(),
+                    dst_schema: to.clone(),
+                    dst_table: t.clone(),
+                    start_id: start_id.clone(),
+                    end_id: end_id.clone(),
+                    filter: filter.clone(),
+                })
+                .collect();
+            let mut sc = mysql_async::Conn::new(src.to_url()?).await?;
+            let mut dc = mysql_async::Conn::new(dst.to_url()?).await?;
+            let rep = verify::verify_tables(&mut sc, &mut dc, &specs, sample_size).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                for t in &rep.tables {
+                    println!(
+                        "[{}] {}.{} → {}.{}  源 {:?} / 目标 {:?}  抽样 {} 缺 {} 异 {}",
+                        if t.matched { "OK" } else { "DIFF" },
+                        t.source_schema,
+                        t.table,
+                        t.target_schema,
+                        t.target_table,
+                        t.source_count,
+                        t.target_count,
+                        t.sampled_rows,
+                        t.missing_in_target,
+                        t.mismatched_rows,
+                    );
+                }
+            }
+            if !rep.all_matched {
+                std::process::exit(1);
+            }
         }
         Cmd::Sync {
             from,
@@ -317,30 +437,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             end_id,
             start_id,
             filter,
+            latest_rows,
+            max_rows_per_sec,
+            batch_delay_ms,
             dry_run,
             no_adaptive,
             disable_foreign_key_checks,
             relax_sql_mode,
         } => {
+            if !dry_run && dst_meta.readonly {
+                return Err(format!(
+                    "目标数据源 '{}' 已开启只读保护 (readonly=true)，禁止写入",
+                    dst_meta.name
+                )
+                .into());
+            }
             let tasks: Vec<TableTaskConfig> = tables
                 .iter()
                 .map(|t| TableTaskConfig {
                     table: t.clone(),
                     src_schema: from.clone(),
                     dst_schema: to.clone(),
-                    dst_table: None,
-                    columns: Vec::new(),
-                    cursor_start: None,
-                    start_id: None,
-                    end_id: None,
-                    truncate_target: None,
-                    create_table: None,
-                    continue_on_error: None,
-                    strip_auto_increment: None,
-                    strip_foreign_keys: None,
-                    map_collation: None,
                     filter: filter.clone(),
-                    table_parallelism: None,
+                    ..Default::default()
                 })
                 .collect();
 
@@ -362,6 +481,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 disable_foreign_key_checks,
                 relax_sql_mode,
                 continue_on_error: true,
+                latest_rows,
+                max_rows_per_sec,
+                batch_delay_ms,
                 ..Default::default()
             };
 
@@ -427,6 +549,57 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
 
+            let _ = store::init();
+            let started_at_ms = now_ms();
+            let started_instant = Instant::now();
+            let task_id = format!("cli_task_{}_{}", started_at_ms / 1000, std::process::id());
+            let store_src = format!("{}:{}/{}", src.host, src.port, from);
+            let store_dst = format!("{}:{}/{}", dst.host, dst.port, to);
+
+            let initial_prog: Vec<StoreTableProgress> = report
+                .tables
+                .iter()
+                .map(|t| StoreTableProgress {
+                    table: t.table.clone(),
+                    target_table: t.target_table.clone(),
+                    planned: t.planned_rows,
+                    rows: 0,
+                    cursor: String::new(),
+                    rps: 0.0,
+                    status: "pending".into(),
+                    error: None,
+                    shards: Vec::new(),
+                })
+                .collect();
+            let prog_state = Arc::new(RwLock::new(initial_prog.clone()));
+            let initial_prog_json = serde_json::to_string(&initial_prog).ok();
+            let resume_json = if src_meta.saved_id.is_some() && dst_meta.saved_id.is_some() {
+                serde_json::to_string(&ResumeTaskConfig {
+                    src_conn_id: src_meta.saved_id.clone(),
+                    dst_conn_id: dst_meta.saved_id.clone(),
+                    source_schema: from.clone(),
+                    target_schema: to.clone(),
+                    tables: tasks.clone(),
+                    options: options.clone(),
+                })
+                .ok()
+            } else {
+                None
+            };
+            let _ = store::record_task_start_meta(&TaskStartMeta {
+                id: &task_id,
+                src: &store_src,
+                dst: &store_dst,
+                src_name: &src_meta.name,
+                dst_name: &dst_meta.name,
+                status: "running",
+                started_at: started_at_ms,
+                trigger_source: "cli",
+                pid: Some(std::process::id()),
+                progress_json: initial_prog_json.as_deref(),
+                resume_config_json: resume_json.as_deref(),
+            });
+
             let cfg = TaskConfig {
                 source: src,
                 target: dst,
@@ -437,14 +610,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let sink = EventSink::new(tx);
             let cancel = CancellationToken::new();
+            let pause = PauseController::new();
 
             // Ctrl-C 优雅取消
             {
                 let cancel = cancel.clone();
+                let pause = pause.clone();
                 tokio::spawn(async move {
                     if tokio::signal::ctrl_c().await.is_ok() {
                         eprintln!("\n收到中断信号，正在停止…（再按一次强制退出）");
                         cancel.cancel();
+                        pause.resume();
                         if tokio::signal::ctrl_c().await.is_ok() {
                             std::process::exit(130);
                         }
@@ -452,9 +628,235 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
             }
 
+            // 监听来自 RowBridge.app「进行中」下发的跨进程控制指令（pause/resume/cancel）
+            let ctrl_stop = CancellationToken::new();
+            {
+                let ctrl_stop = ctrl_stop.clone();
+                let cancel = cancel.clone();
+                let pause = pause.clone();
+                let tid = task_id.clone();
+                let prog_state = Arc::clone(&prog_state);
+                tokio::spawn(async move {
+                    let mut ticks: u32 = 0;
+                    loop {
+                        tokio::select! {
+                            _ = ctrl_stop.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+                        }
+                        if let Ok(Some(cmd)) = store::take_control_cmd(&tid) {
+                            match cmd.as_str() {
+                                "pause" => {
+                                    pause.pause();
+                                    let _ = store::append_log(&tid, now_ms(), "info", None, "已通过外部控制暂停任务");
+                                }
+                                "resume" => {
+                                    pause.resume();
+                                    let _ = store::append_log(&tid, now_ms(), "info", None, "已通过外部控制恢复任务");
+                                }
+                                "cancel" => {
+                                    cancel.cancel();
+                                    pause.resume();
+                                    let _ = store::append_log(&tid, now_ms(), "warn", None, "已通过外部控制请求取消任务");
+                                }
+                                _ => {}
+                            }
+                        }
+                        ticks = ticks.wrapping_add(1);
+                        if ticks.is_multiple_of(7) {
+                            let status = if pause.is_paused() { "paused" } else { "running" };
+                            let (total_rows, done_c, fail_c, pjson) = {
+                                let guard = prog_state.read().unwrap();
+                                (
+                                    guard.iter().map(|t| t.rows).sum::<u64>(),
+                                    guard.iter().filter(|t| t.status == "done").count(),
+                                    guard.iter().filter(|t| t.status == "failed").count(),
+                                    serde_json::to_string(&*guard).ok(),
+                                )
+                            };
+                            let _ = store::record_task_progress_snapshot(
+                                &tid,
+                                status,
+                                total_rows,
+                                done_c,
+                                fail_c,
+                                started_instant.elapsed().as_millis() as u64,
+                                pjson.as_deref(),
+                                now_ms(),
+                            );
+                        }
+                    }
+                });
+            }
+
             let is_json = cli.json;
+            let tid_for_events = task_id.clone();
+            let prog_for_events = Arc::clone(&prog_state);
+            let pause_for_events = pause.clone();
             let printer = tokio::spawn(async move {
+                let mut last_flush = Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .unwrap_or_else(Instant::now);
                 while let Some(e) = rx.recv().await {
+                    let is_batch =
+                        matches!(e, Event::BatchDone { .. } | Event::ShardBatchDone { .. });
+                    {
+                        let mut guard = prog_for_events.write().unwrap();
+                        fn find_t<'a>(
+                            list: &'a mut [StoreTableProgress],
+                            name: &str,
+                        ) -> Option<&'a mut StoreTableProgress> {
+                            list.iter_mut()
+                                .find(|t| t.table == name || t.target_table == name)
+                        }
+                        match &e {
+                            Event::TableStarted { table, .. } => {
+                                if let Some(t) = find_t(&mut guard, table) {
+                                    t.status = "running".into();
+                                }
+                            }
+                            Event::TableShardsPlanned { table, shards } => {
+                                if let Some(t) = find_t(&mut guard, table) {
+                                    t.shards = shards
+                                        .iter()
+                                        .map(|s| StoreShardProgress {
+                                            index: s.index,
+                                            total: s.total,
+                                            range: s.range.clone(),
+                                            rows: 0,
+                                            cursor: String::new(),
+                                            rps: 0.0,
+                                            percent: 0.0,
+                                            status: "running".into(),
+                                            error: None,
+                                        })
+                                        .collect();
+                                }
+                            }
+                            Event::ShardBatchDone {
+                                table,
+                                shard_index,
+                                total_rows,
+                                cursor,
+                                rows_per_sec,
+                                percent,
+                                ..
+                            } => {
+                                if let Some(t) = find_t(&mut guard, table) {
+                                    if let Some(sp) =
+                                        t.shards.iter_mut().find(|s| s.index == *shard_index)
+                                    {
+                                        sp.rows = *total_rows;
+                                        sp.cursor = cursor.clone();
+                                        sp.rps = *rows_per_sec;
+                                        sp.percent = *percent;
+                                        sp.status = "running".into();
+                                    }
+                                }
+                            }
+                            Event::ShardDone {
+                                table,
+                                shard_index,
+                                rows,
+                                ..
+                            } => {
+                                if let Some(t) = find_t(&mut guard, table) {
+                                    if let Some(sp) =
+                                        t.shards.iter_mut().find(|s| s.index == *shard_index)
+                                    {
+                                        sp.rows = *rows;
+                                        sp.percent = 100.0;
+                                        sp.status = "done".into();
+                                    }
+                                }
+                            }
+                            Event::BatchDone {
+                                table,
+                                total_rows,
+                                cursor,
+                                rows_per_sec,
+                                ..
+                            } => {
+                                if let Some(t) = find_t(&mut guard, table) {
+                                    t.rows = *total_rows;
+                                    t.cursor = cursor.clone();
+                                    t.rps = *rows_per_sec;
+                                    t.status = "running".into();
+                                }
+                            }
+                            Event::TableDone { table, rows, .. } => {
+                                if let Some(t) = find_t(&mut guard, table) {
+                                    t.rows = *rows;
+                                    t.status = "done".into();
+                                }
+                                let _ = store::append_log(
+                                    &tid_for_events,
+                                    now_ms(),
+                                    "info",
+                                    Some(table.as_str()),
+                                    &format!("完成 {rows} 行"),
+                                );
+                            }
+                            Event::TableFailed { table, error } => {
+                                if let Some(t) = find_t(&mut guard, table) {
+                                    t.status = "failed".into();
+                                    t.error = Some(error.clone());
+                                }
+                                let _ = store::append_log(
+                                    &tid_for_events,
+                                    now_ms(),
+                                    "error",
+                                    Some(table.as_str()),
+                                    &format!("失败: {error}"),
+                                );
+                            }
+                            Event::Warning { table, message } => {
+                                let _ = store::append_log(
+                                    &tid_for_events,
+                                    now_ms(),
+                                    "warn",
+                                    table.as_deref(),
+                                    message,
+                                );
+                            }
+                            Event::Log {
+                                table,
+                                level,
+                                message,
+                            } => {
+                                let _ = store::append_log(
+                                    &tid_for_events,
+                                    now_ms(),
+                                    level,
+                                    table.as_deref(),
+                                    message,
+                                );
+                            }
+                            _ => {}
+                        }
+                        if !is_batch || last_flush.elapsed() >= Duration::from_millis(500) {
+                            last_flush = Instant::now();
+                            let status = if pause_for_events.is_paused() {
+                                "paused"
+                            } else {
+                                "running"
+                            };
+                            let total_rows: u64 = guard.iter().map(|t| t.rows).sum();
+                            let done_c = guard.iter().filter(|t| t.status == "done").count();
+                            let fail_c = guard.iter().filter(|t| t.status == "failed").count();
+                            let pjson = serde_json::to_string(&*guard).ok();
+                            let _ = store::record_task_progress_snapshot(
+                                &tid_for_events,
+                                status,
+                                total_rows,
+                                done_c,
+                                fail_c,
+                                started_instant.elapsed().as_millis() as u64,
+                                pjson.as_deref(),
+                                now_ms(),
+                            );
+                        }
+                    }
+
                     if is_json {
                         continue;
                     }
@@ -509,15 +911,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             });
 
-            let result = engine::run_task(
-                cfg,
-                &report,
-                sink,
-                cancel,
-                rowbridge_core::engine::PauseController::default(),
-            )
-            .await?;
+            let result = engine::run_task(cfg, &report, sink, cancel, pause).await?;
             let _ = printer.await;
+            ctrl_stop.cancel();
+
+            let final_status = if result.cancelled {
+                "cancelled"
+            } else if result.failed > 0 && result.succeeded == 0 {
+                "failed"
+            } else {
+                "done"
+            };
+            let final_err = if result.failed > 0 {
+                Some(format!("{} 张表同步失败", result.failed))
+            } else {
+                None
+            };
+            let final_prog_json = {
+                let mut guard = prog_state.write().unwrap();
+                for ts in &result.tables {
+                    if let Some(t) = guard
+                        .iter_mut()
+                        .find(|t| t.table == ts.table || t.target_table == ts.table)
+                    {
+                        t.rows = ts.rows;
+                        t.cursor = ts.cursor.clone();
+                        t.status = ts.status.clone();
+                        t.error = ts.error.clone();
+                    }
+                }
+                serde_json::to_string(&*guard).ok()
+            };
+            let _ = store::record_task_finish_with_progress(
+                &task_id,
+                final_status,
+                result.total_rows,
+                result.succeeded,
+                result.failed,
+                result.elapsed_ms,
+                now_ms(),
+                final_err.as_deref(),
+                final_prog_json.as_deref(),
+            );
 
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&result)?);
@@ -530,6 +965,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     result.partial,
                     result.elapsed_ms
                 );
+            }
+            if result.failed > 0 {
+                std::process::exit(1);
             }
         }
     }

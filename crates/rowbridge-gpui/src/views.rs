@@ -432,14 +432,29 @@ impl RowBridgeApp {
                             .justify_between()
                             .pt_1()
                             .child(
-                                Checkbox::new("new-src-tls")
-                                    .small()
-                                    .checked(self.new_source_tls)
-                                    .label("启用 TLS")
-                                    .on_change(cx.listener(|this, checked, _, cx| {
-                                        this.new_source_tls = *checked;
-                                        cx.notify();
-                                    })),
+                                h_flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        Checkbox::new("new-src-tls")
+                                            .small()
+                                            .checked(self.new_source_tls)
+                                            .label("启用 TLS")
+                                            .on_change(cx.listener(|this, checked, _, cx| {
+                                                this.new_source_tls = *checked;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Checkbox::new("new-src-readonly")
+                                            .small()
+                                            .checked(self.new_source_readonly)
+                                            .label("只读保护（禁止写入）")
+                                            .on_change(cx.listener(|this, checked, _, cx| {
+                                                this.new_source_readonly = *checked;
+                                                cx.notify();
+                                            })),
+                                    ),
                             )
                             .child(
                                 h_flex()
@@ -474,13 +489,25 @@ impl RowBridgeApp {
             );
         }
 
+        let warning = cx.theme().warning;
         for conn in &self.saved {
             let id = conn.id.clone();
             let id_dst = conn.id.clone();
+            let ro_id = conn.id.clone();
             let remove_id = conn.id.clone();
             let name = conn.name.clone();
+            let is_readonly = conn.readonly;
             let host = format!("{}@{}:{}", conn.username, conn.host, conn.port);
             let last = conn.last_schema.clone().unwrap_or_else(|| "未记录".into());
+            let mut title_row = h_flex().items_center().gap_1p5().child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(conn.name.clone()),
+            );
+            if is_readonly {
+                title_row = title_row.child(chip("只读保护", warning, card_bg));
+            }
             list = list.child(
                 h_flex()
                     .items_center()
@@ -505,12 +532,7 @@ impl RowBridgeApp {
                             .flex_1()
                             .min_w_0()
                             .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(conn.name.clone()),
-                            )
+                            .child(title_row)
                             .child(div().text_xs().text_color(muted).child(host))
                             .child(
                                 div()
@@ -518,6 +540,21 @@ impl RowBridgeApp {
                                     .text_color(muted)
                                     .child(format!("最近库：{last}")),
                             ),
+                    )
+                    .child(
+                        Button::new(format!("toggle-ro-{ro_id}"))
+                            .xsmall()
+                            .ghost()
+                            .label(if is_readonly { "解除只读" } else { "设为只读" })
+                            .tooltip(if is_readonly {
+                                "解除只读保护后允许作为目标库写入"
+                            } else {
+                                "开启只读保护：在界面、MCP 和 CLI 中均禁止作为目标写入"
+                            })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.toggle_saved_readonly(&ro_id);
+                                cx.notify();
+                            })),
                     )
                     .child(
                         Button::new(format!("use-src-{id}"))
@@ -536,6 +573,12 @@ impl RowBridgeApp {
                             .outline()
                             .icon(IconName::ArrowDown)
                             .label("用作目标库")
+                            .disabled(is_readonly)
+                            .tooltip(if is_readonly {
+                                "只读保护数据源禁止作为同步目标库"
+                            } else {
+                                "设为同步目标数据源"
+                            })
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.pick_saved(crate::model::DbSide::Dst, &id_dst, window, cx);
                                 cx.notify();
@@ -672,6 +715,7 @@ impl RowBridgeApp {
                     TaskStatus::Completed => (muted, "已完成"),
                     TaskStatus::Cancelled => (muted, "已取消"),
                     TaskStatus::Failed => (danger, "失败"),
+                    TaskStatus::Interrupted => (warning, "已中断"),
                 };
 
                 let done = t.total_done();
@@ -842,6 +886,7 @@ impl RowBridgeApp {
                 TaskStatus::Completed => (muted, "已完成"),
                 TaskStatus::Cancelled => (muted, "已取消"),
                 TaskStatus::Failed => (danger, "失败"),
+                TaskStatus::Interrupted => (warning, "已中断"),
             };
 
             let source_color = match task.trigger_source {
@@ -857,85 +902,102 @@ impl RowBridgeApp {
                 accent,
             ));
             head = head.child(chip(status_text, status_color, accent));
-            head = head.child(div().flex_1());
-
-            // 控制操作按钮：仅当前界面本地发起的活跃任务支持直接暂停/继续/取消；
-            // 外部进程（如 MCP）执行中的任务以只读提示替代，避免按钮无效。
             if task.is_external && task.is_active() {
                 let exec_hint = match task.trigger_source {
-                    TaskTriggerSource::Mcp => "由 MCP 进程执行",
-                    TaskTriggerSource::Cli => "由 CLI 进程执行",
-                    TaskTriggerSource::Ui => "由外部进程执行",
+                    TaskTriggerSource::Mcp => "MCP 进程",
+                    TaskTriggerSource::Cli => "CLI 进程",
+                    TaskTriggerSource::Ui => "外部进程",
                 };
                 head = head.child(chip(exec_hint, source_color, accent));
-            } else {
-                match task.status {
-                    TaskStatus::Running => {
-                        let tid = task_id.clone();
+            }
+            head = head.child(div().flex_1());
+
+            // 控制操作按钮：支持本窗口本地任务以及通过 SQLite 控制通道跨进程控制 MCP / CLI 任务。
+            match task.status {
+                TaskStatus::Running => {
+                    let tid = task_id.clone();
+                    head = head.child(
+                        Button::new("task-pause")
+                            .xsmall()
+                            .outline()
+                            .icon(IconName::Pause)
+                            .label("暂停")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.pause_task(&tid);
+                                cx.notify();
+                            })),
+                    );
+                    let tid2 = task_id.clone();
+                    head = head.child(
+                        Button::new("task-cancel")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Close)
+                            .label("取消")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.cancel_task(&tid2);
+                                cx.notify();
+                            })),
+                    );
+                }
+                TaskStatus::Paused => {
+                    let tid = task_id.clone();
+                    head = head.child(
+                        Button::new("task-resume")
+                            .xsmall()
+                            .primary()
+                            .icon(IconName::Play)
+                            .label("继续")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.resume_task(&tid);
+                                cx.notify();
+                            })),
+                    );
+                    let tid2 = task_id.clone();
+                    head = head.child(
+                        Button::new("task-cancel-paused")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Close)
+                            .label("取消")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.cancel_task(&tid2);
+                                cx.notify();
+                            })),
+                    );
+                }
+                _ => {
+                    if matches!(
+                        task.status,
+                        TaskStatus::Interrupted | TaskStatus::Cancelled | TaskStatus::Failed
+                    ) && task.resume_config.is_some()
+                    {
+                        let tid_resume = task_id.clone();
                         head = head.child(
-                            Button::new("task-pause")
-                                .xsmall()
-                                .outline()
-                                .icon(IconName::Pause)
-                                .label("暂停")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.pause_task(&tid);
-                                    cx.notify();
-                                })),
-                        );
-                        let tid2 = task_id.clone();
-                        head = head.child(
-                            Button::new("task-cancel")
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::Close)
-                                .label("取消")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.cancel_task(&tid2);
-                                    cx.notify();
-                                })),
-                        );
-                    }
-                    TaskStatus::Paused => {
-                        let tid = task_id.clone();
-                        head = head.child(
-                            Button::new("task-resume")
+                            Button::new("task-resume-history")
                                 .xsmall()
                                 .primary()
                                 .icon(IconName::Play)
-                                .label("继续")
+                                .label("一键续跑")
+                                .tooltip("从目标表当前 MAX(pk) 断点继续同步（不清空目标表）")
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.resume_task(&tid);
-                                    cx.notify();
-                                })),
-                        );
-                        let tid2 = task_id.clone();
-                        head = head.child(
-                            Button::new("task-cancel-paused")
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::Close)
-                                .label("取消")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.cancel_task(&tid2);
+                                    this.resume_history_task(&tid_resume, cx);
                                     cx.notify();
                                 })),
                         );
                     }
-                    _ => {
-                        let tid = task_id.clone();
-                        head = head.child(
-                            Button::new("task-remove")
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::Delete)
-                                .label("删除记录")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.remove_task(&tid);
-                                    cx.notify();
-                                })),
-                        );
-                    }
+                    let tid = task_id.clone();
+                    head = head.child(
+                        Button::new("task-remove")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Delete)
+                            .label("删除记录")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_task(&tid);
+                                cx.notify();
+                            })),
+                    );
                 }
             }
 
@@ -1015,6 +1077,25 @@ impl RowBridgeApp {
                         .child(chip(dst, muted, card_bg))
                 });
             body = body.child(stats_card);
+            if let Some(err_msg) = task.error.as_deref().filter(|s| !s.trim().is_empty()) {
+                let banner_color = if task.status == TaskStatus::Interrupted {
+                    warning
+                } else {
+                    danger
+                };
+                body = body.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(banner_color)
+                        .bg(accent)
+                        .text_xs()
+                        .text_color(banner_color)
+                        .child(err_msg.to_string()),
+                );
+            }
 
             // 2. 表级子进度清单（若单表开启了多线程分片，同时展开各分片线程进度）
             let mut has_shards = false;
@@ -1033,6 +1114,8 @@ impl RowBridgeApp {
                     "running" => chip(format!("{:.0} 行/s", p.rps), cx.theme().primary, card_bg),
                     "done" => chip("已完成", success, card_bg),
                     "failed" => chip("失败", danger, card_bg),
+                    "cancelled" => chip("已取消", warning, card_bg),
+                    "interrupted" => chip("已中断", warning, card_bg),
                     _ => chip("排队中", muted, card_bg),
                 };
 

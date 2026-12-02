@@ -3,6 +3,7 @@
 //! 注意：MCP stdio 协议独占 stdout 传输 JSON-RPC 2.0 消息，
 //! 本进程内所有诊断信息只允许写入 stderr。
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::Parser;
@@ -36,6 +37,10 @@ struct Args {
         value_parser = clap::value_parser!(u64).range(0..=300)
     )]
     default_wait_seconds: u64,
+
+    /// 内部参数：独立后台脱离进程执行同步任务（由 sync_tables detach=true 拉起）
+    #[arg(long, hide = true)]
+    run_detached_task: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -47,6 +52,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Err(e) = store::init() {
         eprintln!("[rowbridge-mcp] 初始化历史库失败（继续启动，历史记录不可用）: {e}");
+    }
+
+    if let Some(spec_path) = args.run_detached_task {
+        if let Err(e) = rowbridge_mcp::tasks::run_detached_task_file(spec_path).await {
+            eprintln!("[rowbridge-mcp] 脱离后台任务执行失败: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
     }
 
     let policy = ServerPolicy {

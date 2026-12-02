@@ -20,5 +20,6 @@ pub mod introspect;
 pub mod preflight;
 pub mod store;
 pub mod value;
+pub mod verify;
 
 pub use error::{Error, Result};

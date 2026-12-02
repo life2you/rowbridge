@@ -28,10 +28,17 @@ pub struct RewriteOptions {
     pub strip_foreign_keys: bool,
     /// collation 降级映射
     pub map_collation: bool,
+    /// 目标为 MySQL 5.7（< 8.0）时自动移除 8.0 独有不兼容语法（INVISIBLE、CHECK、ENCRYPTION 条件注释）
+    #[serde(default = "default_true")]
+    pub compat_57_ddl: bool,
     /// 目标服务端主版本号，用于判断是否需要降级
     pub target_version: (u16, u16, u16),
     /// 目标是否为 MariaDB
     pub target_is_mariadb: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// 改写结果，包括最终 DDL 和每一步做过的改动（给 UI 展示）。
@@ -98,22 +105,52 @@ pub fn rewrite_create_table(original: &str, opts: &RewriteOptions) -> RewriteRes
         }
     }
 
-    // 5. 高版本特性检测（只警告，不改）
+    // 5. MySQL 8.0 → 5.7 兼容改写（移除 INVISIBLE 列属性、CHECK 约束、8.0 条件注释等）
     let target_major_minor = (opts.target_version.0, opts.target_version.1);
-    if !opts.target_is_mariadb && target_major_minor < (8, 0) {
-        let lower = ddl.to_ascii_lowercase();
-        if lower.contains(" check (") {
-            warnings.push("源表含 CHECK 约束，目标端 MySQL < 8.0.16 会忽略该约束".into());
+    let is_mysql_below_8 = !opts.target_is_mariadb && target_major_minor < (8, 0);
+    if is_mysql_below_8 && opts.compat_57_ddl {
+        let (new_ddl, removed_invisible) = strip_invisible_columns(&ddl);
+        if removed_invisible > 0 {
+            changes.push(RewriteChange {
+                kind: "compat_57".into(),
+                detail: format!("移除 {removed_invisible} 处 MySQL 8.0 INVISIBLE 列属性"),
+            });
+            ddl = new_ddl;
         }
-        if lower.contains("invisible") {
+        let (new_ddl, removed_checks) = strip_check_constraints(&ddl);
+        if !removed_checks.is_empty() {
+            changes.push(RewriteChange {
+                kind: "compat_57".into(),
+                detail: format!(
+                    "移除 {} 个 MySQL 5.7 不支持的 CHECK 约束: {}",
+                    removed_checks.len(),
+                    removed_checks.join(", ")
+                ),
+            });
+            ddl = new_ddl;
+        }
+        let (new_ddl, stripped_80_comments) = strip_mysql8_table_hints(&ddl);
+        if stripped_80_comments > 0 {
+            changes.push(RewriteChange {
+                kind: "compat_57".into(),
+                detail: format!("清理 {stripped_80_comments} 处 MySQL 8.0 专属表/索引注释"),
+            });
+            ddl = new_ddl;
+        }
+    }
+
+    // 6. 高版本特性残留检测（无法安全自动改写的保留警告）
+    if is_mysql_below_8 {
+        let lower = ddl.to_ascii_lowercase();
+        if lower.contains(" check (") || lower.contains(" check(") {
+            warnings.push("源表含 CHECK 约束，目标端 MySQL < 8.0.16 会忽略或报错".into());
+        }
+        if lower.contains(" invisible") {
             warnings.push("源表含 INVISIBLE 列，目标端 MySQL < 8.0.23 不支持".into());
         }
         if lower.contains("default (") {
             warnings
                 .push("源表含表达式默认值 `DEFAULT (expr)`，目标端 MySQL < 8.0.13 不支持".into());
-        }
-        if lower.contains("engine=innodb") && lower.contains("row_format") {
-            // 无害
         }
     }
     if opts.target_is_mariadb && ddl.to_ascii_lowercase().contains("json") {
@@ -361,6 +398,168 @@ fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> 
     out
 }
 
+/// 移除列/索引定义中的 MySQL 8.0 `/*!80023 INVISIBLE */` 与独立的 `INVISIBLE` 关键字（跳过单引号和反引号字面量）。
+fn strip_invisible_columns(ddl: &str) -> (String, usize) {
+    let mut count = 0usize;
+    let mut out = String::with_capacity(ddl.len());
+    let had_trailing_newline = ddl.ends_with('\n');
+
+    for (line_idx, line) in ddl.lines().enumerate() {
+        if line_idx > 0 {
+            out.push('\n');
+        }
+        let cleaned = strip_token_outside_quotes(line, "/*!80023 invisible */", &mut count);
+        let cleaned = strip_token_outside_quotes(&cleaned, "/*!80000 invisible */", &mut count);
+        let cleaned = strip_word_outside_quotes(&cleaned, "invisible", &mut count);
+        out.push_str(&cleaned);
+    }
+    if had_trailing_newline {
+        out.push('\n');
+    }
+    (out, count)
+}
+
+fn strip_token_outside_quotes(line: &str, needle_lower: &str, count: &mut usize) -> String {
+    let lower = line.to_ascii_lowercase();
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_backtick = false;
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !in_backtick && b == b'\'' {
+            in_single = !in_single;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'`' {
+            in_backtick = !in_backtick;
+            out.push('`');
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_backtick && lower[i..].starts_with(needle_lower) {
+            *count += 1;
+            if out.ends_with(' ') {
+                out.pop();
+            }
+            i += needle_lower.len();
+            continue;
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn strip_word_outside_quotes(line: &str, word_lower: &str, count: &mut usize) -> String {
+    let lower = line.to_ascii_lowercase();
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_backtick = false;
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !in_backtick && b == b'\'' {
+            in_single = !in_single;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'`' {
+            in_backtick = !in_backtick;
+            out.push('`');
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_backtick && lower[i..].starts_with(word_lower) {
+            let prev_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
+            let after_idx = i + word_lower.len();
+            let next_ok = after_idx >= bytes.len()
+                || bytes[after_idx].is_ascii_whitespace()
+                || bytes[after_idx] == b',';
+            if prev_ok && next_ok {
+                *count += 1;
+                if out.ends_with(' ') {
+                    out.pop();
+                }
+                i = after_idx;
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// 移除 MySQL 8.0 表级 `CONSTRAINT ... CHECK (...)` 或 `/*!80016 CHECK (...) */` 约束行，并修正前一行尾随逗号。
+fn strip_check_constraints(ddl: &str) -> (String, Vec<String>) {
+    let mut removed = Vec::new();
+    let mut out_lines: Vec<String> = Vec::new();
+    let had_trailing_newline = ddl.ends_with('\n');
+
+    for line in ddl.lines() {
+        let trimmed = line.trim_start();
+        let lower = trimmed.to_ascii_lowercase();
+        let is_check_line = (lower.starts_with("constraint")
+            && (lower.contains(" check (") || lower.contains(" check(")))
+            || lower.starts_with("check (")
+            || lower.starts_with("check(")
+            || (lower.starts_with("/*!80016") && lower.contains("check"));
+
+        if is_check_line {
+            let name = extract_constraint_name(trimmed).unwrap_or_else(|| "(未命名 CHECK)".into());
+            removed.push(name);
+            continue;
+        }
+        out_lines.push(line.to_string());
+    }
+
+    if !removed.is_empty() {
+        if let Some(close_idx) = out_lines
+            .iter()
+            .rposition(|l| l.trim_start().starts_with(')'))
+        {
+            if close_idx > 0 {
+                let prev = out_lines[close_idx - 1].trim_end();
+                if prev.ends_with(',') {
+                    out_lines[close_idx - 1] = prev.trim_end_matches(',').to_string();
+                }
+            }
+        }
+    }
+
+    let mut joined = out_lines.join("\n");
+    if had_trailing_newline {
+        joined.push('\n');
+    }
+    (joined, removed)
+}
+
+/// 清理表尾或索引尾的 MySQL 8.0 专属注释（如 `/*!80016 DEFAULT ENCRYPTION='N' */`）。
+fn strip_mysql8_table_hints(ddl: &str) -> (String, usize) {
+    let mut count = 0usize;
+    let mut out = ddl.to_string();
+    for pat in [
+        "/*!80016 encryption='n' */",
+        "/*!80016 encryption='y' */",
+        "/*!80016 default encryption='n' */",
+        "/*!80016 not enforced */",
+    ] {
+        let next = strip_token_outside_quotes(&out, pat, &mut count);
+        out = next;
+    }
+    (out, count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,6 +571,7 @@ mod tests {
             strip_auto_increment: true,
             strip_foreign_keys: true,
             map_collation: true,
+            compat_57_ddl: true,
             target_version: (8, 0, 36),
             target_is_mariadb: false,
         }
@@ -452,8 +652,24 @@ mod tests {
     fn warns_on_low_version_features() {
         let mut o = opts();
         o.target_version = (5, 7, 44);
+        o.compat_57_ddl = false;
         let ddl = "CREATE TABLE `a` (\n `id` int,\n `v` int CHECK (v > 0)\n)";
         let r = rewrite_create_table(ddl, &o);
         assert!(r.warnings.iter().any(|w| w.contains("CHECK")));
+    }
+
+    #[test]
+    fn compat_57_strips_invisible_and_check_constraints() {
+        let mut o = opts();
+        o.target_version = (5, 7, 44);
+        o.compat_57_ddl = true;
+        let ddl = "CREATE TABLE `a` (\n  `id` int NOT NULL,\n  `secret` varchar(32) /*!80023 INVISIBLE */ DEFAULT NULL COMMENT 'keep invisible word',\n  `age` int DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  CONSTRAINT `chk_age` CHECK ((`age` >= 0))\n) ENGINE=InnoDB /*!80016 ENCRYPTION='N' */";
+        let r = rewrite_create_table(ddl, &o);
+        assert!(!r.ddl.contains("80023"), "{}", r.ddl);
+        assert!(!r.ddl.contains("chk_age"), "{}", r.ddl);
+        assert!(!r.ddl.contains("ENCRYPTION"), "{}", r.ddl);
+        assert!(r.ddl.contains("COMMENT 'keep invisible word'"), "{}", r.ddl);
+        assert!(r.ddl.contains("PRIMARY KEY (`id`)\n)"), "{}", r.ddl);
+        assert!(r.changes.iter().any(|c| c.kind == "compat_57"));
     }
 }

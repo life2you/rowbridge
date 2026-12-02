@@ -882,3 +882,253 @@ async fn mcp_upsert_truncate_and_cancel_resume_on_real_mysql() {
     client.close();
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[tokio::test]
+#[ignore = "需要本机 3307/3308 双测试 MySQL 实例"]
+async fn mcp_v09_latest_rows_ratelimit_verify_and_detach() {
+    let home = make_temp_home("v09");
+
+    // 准备 5000 行测试表 db_a.mcp_v09_t
+    {
+        let mut src = mysql_conn(3307).await;
+        let mut dst = mysql_conn(3308).await;
+        dst.query_drop("DROP DATABASE IF EXISTS db_mcp_v09")
+            .await
+            .unwrap();
+        dst.query_drop("DROP DATABASE IF EXISTS db_mcp_v09_detach")
+            .await
+            .unwrap();
+        src.query_drop("DROP TABLE IF EXISTS db_a.mcp_v09_t")
+            .await
+            .unwrap();
+        src.query_drop(
+            "CREATE TABLE db_a.mcp_v09_t (
+                id BIGINT NOT NULL PRIMARY KEY,
+                note VARCHAR(64) NOT NULL
+            ) ENGINE=InnoDB",
+        )
+        .await
+        .unwrap();
+        let mut values = Vec::with_capacity(500);
+        for id in 1..=5000u64 {
+            values.push(format!("({id}, 'row_{id}')"));
+            if values.len() == 500 {
+                let sql = format!("INSERT INTO db_a.mcp_v09_t VALUES {}", values.join(","));
+                src.query_drop(sql).await.unwrap();
+                values.clear();
+            }
+        }
+        let _ = src.disconnect().await;
+        let _ = dst.disconnect().await;
+    }
+
+    let mut client = McpClient::spawn(&home, &["--saved-connections-only"]);
+
+    // 1. latest_rows + batch_delay_ms 抽最新 500 行
+    let t0 = Instant::now();
+    let sync_res = client.call_tool(
+        "sync_tables",
+        json!({
+            "source": "src_3307",
+            "target": "dst_3308",
+            "source_schema": "db_a",
+            "target_schema": "db_mcp_v09",
+            "tables": [
+                { "table": "mcp_v09_t", "latest_rows": 500 }
+            ],
+            "options": {
+                "batch_size": 100,
+                "adaptive_batch": false,
+                "batch_delay_ms": 20,
+                "max_rows_per_sec": 20000
+            }
+        }),
+    );
+    let elapsed = t0.elapsed();
+    assert_eq!(sync_res["isError"], false, "latest_rows 同步失败: {sync_res}");
+    assert!(
+        elapsed >= Duration::from_millis(80),
+        "batch_delay_ms=20 应至少延迟 80ms，实际 {:?}",
+        elapsed
+    );
+
+    {
+        let mut dst = mysql_conn(3308).await;
+        let (cnt, min_id, max_id): (u64, u64, u64) = dst
+            .query_first("SELECT COUNT(*), MIN(id), MAX(id) FROM db_mcp_v09.mcp_v09_t")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cnt, 500);
+        assert_eq!(min_id, 4501);
+        assert_eq!(max_id, 5000);
+        let _ = dst.disconnect().await;
+    }
+
+    // 2. verify_sync：范围核验应全部一致
+    let verify_ok = client.call_tool(
+        "verify_sync",
+        json!({
+            "source": "src_3307",
+            "target": "dst_3308",
+            "source_schema": "db_a",
+            "target_schema": "db_mcp_v09",
+            "tables": [
+                { "table": "mcp_v09_t", "start_id": "4501", "end_id": "5000" }
+            ],
+            "sample_size": 20
+        }),
+    );
+    assert_eq!(verify_ok["isError"], false, "verify_sync 失败: {verify_ok}");
+    assert_eq!(verify_ok["structuredContent"]["all_matched"], true);
+    assert_eq!(
+        verify_ok["structuredContent"]["report"]["tables"][0]["source_count"],
+        500
+    );
+    assert_eq!(
+        verify_ok["structuredContent"]["report"]["tables"][0]["target_count"],
+        500
+    );
+
+    // 篡改目标表首行，验证 verify_sync 能检出列级差异
+    {
+        let mut dst = mysql_conn(3308).await;
+        dst.query_drop("UPDATE db_mcp_v09.mcp_v09_t SET note = 'TAMPERED' WHERE id = 4501")
+            .await
+            .unwrap();
+        let _ = dst.disconnect().await;
+    }
+    let verify_diff = client.call_tool(
+        "verify_sync",
+        json!({
+            "source": "src_3307",
+            "target": "dst_3308",
+            "source_schema": "db_a",
+            "target_schema": "db_mcp_v09",
+            "tables": [
+                { "table": "mcp_v09_t", "start_id": "4501", "end_id": "5000" }
+            ],
+            "sample_size": 20
+        }),
+    );
+    assert_eq!(verify_diff["isError"], false);
+    assert_eq!(verify_diff["structuredContent"]["all_matched"], false);
+    assert_eq!(
+        verify_diff["structuredContent"]["report"]["tables"][0]["mismatched_rows"],
+        1
+    );
+    let diffs = verify_diff["structuredContent"]["report"]["tables"][0]["diffs"]
+        .as_array()
+        .unwrap();
+    assert!(!diffs.is_empty(), "应检测到被篡改的行差异: {verify_diff}");
+    assert_eq!(diffs[0]["pk"], "4501");
+    assert_eq!(diffs[0]["mismatches"][0]["column"], "note");
+
+    // 3. detach: true 脱离会话后台执行 + 关闭原 MCP 客户端后由新客户端跨进程查询与取消
+    let detached = client.call_tool(
+        "sync_tables",
+        json!({
+            "source": "src_3307",
+            "target": "dst_3308",
+            "source_schema": "db_a",
+            "target_schema": "db_mcp_v09_detach",
+            "tables": ["mcp_v09_t"],
+            "options": {
+                "batch_size": 100,
+                "adaptive_batch": false,
+                "batch_delay_ms": 50
+            },
+            "detach": true
+        }),
+    );
+    assert_eq!(detached["isError"], false, "detach 启动失败: {detached}");
+    assert_eq!(detached["structuredContent"]["detached"], true);
+    let detach_task_id = detached["structuredContent"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 立即关闭原 MCP 客户端，模拟用户关闭 AI 对话
+    client.close();
+
+    // 启动第二个全新 MCP 会话，通过 SQLite 观察进度并跨进程取消
+    let mut client2 = McpClient::spawn(&home, &["--saved-connections-only"]);
+    let wait_start = Instant::now();
+    let mut saw_progress = false;
+    while wait_start.elapsed() < Duration::from_secs(10) {
+        let snap = client2.call_tool(
+            "get_sync_task",
+            json!({ "task_id": detach_task_id, "include_logs": true }),
+        );
+        assert_eq!(snap["isError"], false, "新会话查脱离任务失败: {snap}");
+        let task = &snap["structuredContent"]["task"];
+        let synced = task["synced_rows"].as_u64().unwrap_or(0);
+        let tables_len = task["tables"].as_array().map(|a| a.len()).unwrap_or(0);
+        if synced >= 100 && tables_len == 1 {
+            assert!(
+                task["source"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("测试源库3307"),
+                "source 应包含展示名: {task}"
+            );
+            assert!(
+                task["target"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("测试目标库3308"),
+                "target 应包含展示名: {task}"
+            );
+            assert_eq!(task["tables"][0]["table"], "mcp_v09_t");
+            saw_progress = true;
+            break;
+        }
+        if task["status"] != "running" && task["status"] != "paused" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    assert!(saw_progress, "脱离后台子进程应在原客户端关闭后继续推进并写入逐表进度");
+
+    let ctrl = client2.call_tool(
+        "control_sync_task",
+        json!({ "task_id": detach_task_id, "action": "cancel" }),
+    );
+    assert_eq!(ctrl["isError"], false, "跨进程 cancel 失败: {ctrl}");
+
+    let final_status = loop {
+        let snap = client2.call_tool(
+            "get_sync_task",
+            json!({ "task_id": detach_task_id, "include_logs": false }),
+        );
+        let st = snap["structuredContent"]["task"]["status"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        if st != "running" && st != "paused" {
+            break st;
+        }
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(20),
+            "等待跨进程取消超时"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(final_status, "cancelled", "脱离进程应响应跨进程 cancel 退出");
+
+    client2.close();
+
+    // 清理测试库表
+    {
+        let mut src = mysql_conn(3307).await;
+        let mut dst = mysql_conn(3308).await;
+        let _ = src.query_drop("DROP TABLE IF EXISTS db_a.mcp_v09_t").await;
+        let _ = dst.query_drop("DROP DATABASE IF EXISTS db_mcp_v09").await;
+        let _ = dst
+            .query_drop("DROP DATABASE IF EXISTS db_mcp_v09_detach")
+            .await;
+        let _ = src.disconnect().await;
+        let _ = dst.disconnect().await;
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}

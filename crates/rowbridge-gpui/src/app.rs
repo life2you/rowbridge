@@ -75,6 +75,7 @@ pub struct RowBridgeApp {
     pub(crate) new_source_user: Entity<InputState>,
     pub(crate) new_source_password: Entity<InputState>,
     pub(crate) new_source_tls: bool,
+    pub(crate) new_source_readonly: bool,
 
     pub(crate) view: Tab,
     pub(crate) show_advanced: bool,
@@ -198,6 +199,7 @@ impl RowBridgeApp {
             new_source_user,
             new_source_password,
             new_source_tls: false,
+            new_source_readonly: false,
             view: Tab::Sync,
             show_advanced: false,
             smoke_done: false,
@@ -207,10 +209,14 @@ impl RowBridgeApp {
         if let Some(first) = app.saved.first().cloned() {
             let id = first.id.clone();
             app.pick_saved(DbSide::Src, &id, window, cx);
-            if let Some(second) = app.saved.get(1).cloned() {
+            if let Some(second) = app
+                .saved
+                .iter()
+                .find(|c| c.id != id && !c.readonly)
+                .or_else(|| app.saved.iter().find(|c| !c.readonly))
+                .cloned()
+            {
                 app.pick_saved(DbSide::Dst, &second.id, window, cx);
-            } else {
-                app.pick_saved(DbSide::Dst, &id, window, cx);
             }
         }
 
@@ -593,8 +599,21 @@ impl RowBridgeApp {
             && !self.preflighting
     }
 
+    /// 目标数据源是否处于只读保护状态（禁止写入、建库、建表或同步数据）。
+    pub(crate) fn dst_is_readonly(&self) -> bool {
+        if self.dst.readonly {
+            return true;
+        }
+        if let Some(id) = self.dst.saved_id.as_deref() {
+            if self.saved.iter().any(|c| c.id == id && c.readonly) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn can_start(&self) -> bool {
-        if self.preflighting {
+        if self.preflighting || self.dst_is_readonly() {
             return false;
         }
         if let Some(r) = &self.report {
@@ -928,6 +947,7 @@ impl RowBridgeApp {
             password: cfg.password,
             use_tls: cfg.use_tls,
             last_schema: self.schema(side),
+            readonly: self.panel(side).readonly,
         };
         match connections::upsert(conn) {
             Ok(list) => {
@@ -940,6 +960,30 @@ impl RowBridgeApp {
         }
     }
 
+    pub(crate) fn toggle_saved_readonly(&mut self, id: &str) {
+        let Some(mut conn) = self.saved.iter().find(|c| c.id == id).cloned() else {
+            return;
+        };
+        conn.readonly = !conn.readonly;
+        let next = conn.readonly;
+        let name = conn.name.clone();
+        if let Ok(list) = connections::upsert(conn) {
+            self.saved = list;
+            for side in [DbSide::Src, DbSide::Dst] {
+                if self.panel(side).saved_id.as_deref() == Some(id) {
+                    self.panel_mut(side).readonly = next;
+                }
+            }
+            self.push_log(
+                "info",
+                format!(
+                    "数据源「{name}」已{}",
+                    if next { "启用只读保护" } else { "解除只读保护" }
+                ),
+            );
+        }
+    }
+
     pub(crate) fn remove_saved(&mut self, id: &str) {
         if let Ok(list) = connections::remove(id) {
             self.saved = list;
@@ -949,6 +993,7 @@ impl RowBridgeApp {
                 let panel = self.panel_mut(side);
                 panel.saved_id = None;
                 panel.label = None;
+                panel.readonly = false;
             }
         }
     }
@@ -984,10 +1029,12 @@ impl RowBridgeApp {
             password,
             use_tls: self.new_source_tls,
             last_schema: None,
+            readonly: self.new_source_readonly,
         };
         if let Ok(list) = connections::upsert(conn) {
             self.saved = list;
             self.adding_source = false;
+            self.new_source_readonly = false;
             set_input(&self.new_source_name, "", window, cx);
             set_input(&self.new_source_password, "", window, cx);
             self.push_log("info", "已新建并保存数据源");
@@ -1116,6 +1163,12 @@ impl RowBridgeApp {
 
     /// 目标库不存在时，用户确认后：建库开关打开 → 预检 →（通过则）自动开始。
     pub(crate) fn create_target_db_and_start(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.dst_is_readonly() {
+            let msg = "目标数据源已启用只读保护，禁止创建数据库或写入数据";
+            self.status = Some((false, msg.into()));
+            self.push_log("error", msg);
+            return;
+        }
         self.dst_schema = Some(name.clone());
         self.dst_schema_wanted = Some(name.clone());
         self.opt.create_database = true;
@@ -1213,9 +1266,11 @@ impl RowBridgeApp {
                 strip_foreign_keys: t.over.strip_foreign_keys,
                 strip_auto_increment: t.over.strip_auto_increment,
                 map_collation: t.over.map_collation,
+                compat_57_ddl: None,
                 continue_on_error: t.over.continue_on_error,
                 filter: t.over.filter.clone(),
                 table_parallelism: t.over.table_parallelism,
+                latest_rows: None,
             })
             .collect();
         if tables.is_empty() {
@@ -1243,12 +1298,16 @@ impl RowBridgeApp {
             strip_foreign_keys: self.opt.strip_foreign_keys,
             strip_auto_increment: self.opt.strip_auto_increment,
             map_collation: self.opt.map_collation,
+            compat_57_ddl: true,
             add_missing_columns: self.opt.add_missing_columns,
             disable_foreign_key_checks: self.opt.disable_foreign_key_checks,
             truncate_target: self.opt.truncate_target,
             relax_sql_mode: self.opt.relax_sql_mode,
             continue_on_error: self.opt.continue_on_error,
             max_retries: 3,
+            latest_rows: None,
+            max_rows_per_sec: None,
+            batch_delay_ms: 0,
         };
         Some(TaskConfig {
             source: self.src.conn_config(cx),
@@ -1316,6 +1375,12 @@ impl RowBridgeApp {
     }
 
     pub(crate) fn do_sync_schema(&mut self, cx: &mut Context<Self>) {
+        if self.dst_is_readonly() {
+            let msg = "目标数据源已启用只读保护，禁止同步表结构";
+            self.status = Some((false, msg.into()));
+            self.push_log("error", msg);
+            return;
+        }
         let (Some(cfg), Some(report)) = (self.build_task_config(cx), self.report.clone()) else {
             return;
         };
@@ -1353,21 +1418,63 @@ impl RowBridgeApp {
     }
 
     pub(crate) fn do_start(&mut self, cx: &mut Context<Self>) {
+        if self.dst_is_readonly() {
+            let msg = "目标数据源已启用只读保护，禁止写入数据";
+            self.status = Some((false, msg.into()));
+            self.push_log("error", msg);
+            return;
+        }
         let (Some(cfg), Some(report)) = (self.build_task_config(cx), self.report.clone()) else {
             return;
         };
 
+        let src_name = self.panel(DbSide::Src).display_name(cx).to_string();
+        let dst_name = self.panel(DbSide::Dst).display_name(cx).to_string();
+        let src_conn_id = self.src.saved_id.clone();
+        let dst_conn_id = self.dst.saved_id.clone();
+
+        self.launch_sync_task(
+            cfg,
+            report,
+            src_conn_id,
+            dst_conn_id,
+            src_name,
+            dst_name,
+            true,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_sync_task(
+        &mut self,
+        cfg: TaskConfig,
+        report: PreflightReport,
+        src_conn_id: Option<String>,
+        dst_conn_id: Option<String>,
+        src_name: String,
+        dst_name: String,
+        clear_batch: bool,
+        cx: &mut Context<Self>,
+    ) {
         let task_id = format!("task_{}", chrono::Local::now().format("%m%d_%H%M%S"));
         let cancel = CancellationToken::new();
         let pause = rowbridge_core::engine::PauseController::new();
 
-        // 任务卡上要能区分「哪个数据源 → 哪个数据源」，所以把连接展示名与实例地址一并留存。
-        let src_name = self.panel(DbSide::Src).display_name(cx).to_string();
-        let dst_name = self.panel(DbSide::Dst).display_name(cx).to_string();
-        let src_ep = format!("{}:{}", self.src.host_text(cx), self.src.port_text(cx));
-        let dst_ep = format!("{}:{}", self.dst.host_text(cx), self.dst.port_text(cx));
-        let src_schema = self.src_schema.clone().unwrap_or_default();
-        let dst_schema = self.dst_schema.clone().unwrap_or_default();
+        let src_ep = format!("{}:{}", cfg.source.host, cfg.source.port);
+        let dst_ep = format!("{}:{}", cfg.target.host, cfg.target.port);
+        let src_schema = cfg
+            .tables
+            .first()
+            .map(|t| t.src_schema.clone())
+            .or_else(|| cfg.source.schema.clone())
+            .unwrap_or_default();
+        let dst_schema = cfg
+            .tables
+            .first()
+            .map(|t| t.dst_schema.clone())
+            .or_else(|| cfg.target.schema.clone())
+            .unwrap_or_default();
 
         let table_names: Vec<String> = report.tables.iter().map(|t| t.table.clone()).collect();
         let task_name = format!("{src_schema} → {dst_schema}");
@@ -1388,6 +1495,18 @@ impl RowBridgeApp {
         let store_src = format!("{src_ep}/{src_schema}");
         let store_dst = format!("{dst_ep}/{dst_schema}");
         let started_at_ms = now_ms();
+        let started_instant = std::time::Instant::now();
+
+        let resume_cfg = store::ResumeTaskConfig {
+            src_conn_id,
+            dst_conn_id,
+            source_schema: src_schema.clone(),
+            target_schema: dst_schema.clone(),
+            tables: cfg.tables.clone(),
+            options: cfg.options.clone(),
+        };
+        let resume_json = serde_json::to_string(&resume_cfg).ok();
+
         let task = SyncTask {
             id: task_id.clone(),
             name: task_name,
@@ -1395,8 +1514,8 @@ impl RowBridgeApp {
             started_at_ms,
             trigger_source: TaskTriggerSource::Ui,
             is_external: false,
-            src_name,
-            dst_name,
+            src_name: src_name.clone(),
+            dst_name: dst_name.clone(),
             src_ep,
             dst_ep,
             src_schema,
@@ -1408,19 +1527,28 @@ impl RowBridgeApp {
             progress,
             logs: vec![initial_log],
             error: None,
+            resume_config: Some(resume_cfg),
+            raw_progress_json: None,
         };
+        let init_prog_json = serde_json::to_string(&task.to_store_progress()).ok();
 
         self.tasks.insert(0, task);
         self.selected_task_id = Some(task_id.clone());
-        store::record_task_start_with_source(
-            &task_id,
-            &store_src,
-            &store_dst,
-            "running",
-            started_at_ms,
-            "ui",
-        )
-        .unwrap_or_else(|e| eprintln!("[store] 任务落库失败：{e}"));
+        let meta = store::TaskStartMeta {
+            id: &task_id,
+            src: &store_src,
+            dst: &store_dst,
+            src_name: &src_name,
+            dst_name: &dst_name,
+            status: "running",
+            started_at: started_at_ms,
+            trigger_source: "ui",
+            pid: Some(std::process::id()),
+            progress_json: init_prog_json.as_deref(),
+            resume_config_json: resume_json.as_deref(),
+        };
+        store::record_task_start_meta(&meta)
+            .unwrap_or_else(|e| eprintln!("[store] 任务落库失败：{e}"));
 
         let handle = ops::start_sync(cfg, report.clone(), cancel, pause);
         self.status = Some((true, "已加入同步任务，可继续添加".into()));
@@ -1429,9 +1557,11 @@ impl RowBridgeApp {
             format!("已创建同步任务 [{task_id}]，进度见「进行中」"),
         );
 
-        // 任务已交给「进行中」，同步界面立即回到空白批次状态（保留源/目标库与连接），
-        // 不跳转页签，用户可以直接继续勾表、预检、创建下一个任务。
-        self.reset_batch();
+        if clear_batch {
+            // 任务已交给「进行中」，同步界面立即回到空白批次状态（保留源/目标库与连接），
+            // 不跳转页签，用户可以直接继续勾表、预检、创建下一个任务。
+            self.reset_batch();
+        }
 
         let tid = task_id.clone();
         cx.spawn(async move |this, cx| {
@@ -1442,6 +1572,7 @@ impl RowBridgeApp {
                 .unwrap_or_else(std::time::Instant::now);
             let mut persisted_logs: usize = 0;
             let mut last_persist = std::time::Instant::now();
+            let mut last_snap = std::time::Instant::now();
             while let Some(ev) = events.recv().await {
                 let tid = tid.clone();
                 let is_batch = matches!(
@@ -1453,6 +1584,11 @@ impl RowBridgeApp {
                 if should_notify {
                     last_notify = std::time::Instant::now();
                 }
+                let should_snap = !is_batch
+                    || last_snap.elapsed() >= std::time::Duration::from_millis(1200);
+                if should_snap {
+                    last_snap = std::time::Instant::now();
+                }
                 let _ = this.update(cx, |this, cx| {
                     if let Some(task) = this.tasks.iter_mut().find(|t| t.id == tid) {
                         Self::apply_task_event(task, &ev);
@@ -1462,6 +1598,30 @@ impl RowBridgeApp {
                             &mut persisted_logs,
                             &mut last_persist,
                         );
+                        if should_snap {
+                            let total: u64 = task.progress.values().map(|p| p.rows).sum();
+                            let done_c = task
+                                .progress
+                                .values()
+                                .filter(|p| p.status == "done")
+                                .count();
+                            let fail_c = task
+                                .progress
+                                .values()
+                                .filter(|p| p.status == "failed")
+                                .count();
+                            let pjson = serde_json::to_string(&task.to_store_progress()).ok();
+                            let _ = store::record_task_progress_snapshot(
+                                &task.id,
+                                task.status.store_key(),
+                                total,
+                                done_c,
+                                fail_c,
+                                started_instant.elapsed().as_millis() as u64,
+                                pjson.as_deref(),
+                                now_ms(),
+                            );
+                        }
                     }
                     this.on_event(ev);
                     if should_notify {
@@ -1473,30 +1633,43 @@ impl RowBridgeApp {
             let tid = tid.clone();
             let _ = this.update(cx, |this, cx| {
                 if let Some(task) = this.tasks.iter_mut().find(|t| t.id == tid) {
-                    let finish = |task: &SyncTask, error: Option<&str>, elapsed_ms: u64| {
-                        let total: u64 = task.progress.values().map(|p| p.rows).sum();
-                        let done: usize = task
-                            .progress
-                            .values()
-                            .filter(|p| p.status == "done")
-                            .count();
-                        let failed_t: usize = task
-                            .progress
-                            .values()
-                            .filter(|p| p.status == "failed")
-                            .count();
-                        store::record_task_finish(
-                            &task.id,
-                            task.status.store_key(),
-                            total,
-                            done,
-                            failed_t,
-                            elapsed_ms,
-                            now_ms(),
-                            error,
-                        )
-                        .unwrap_or_else(|e| eprintln!("[store] 任务状态落库失败：{e}"));
-                    };
+                    let finish =
+                        |task: &SyncTask, persisted: usize, error: Option<&str>, elapsed_ms: u64| {
+                            let start = persisted.max(1).min(task.logs.len());
+                            for entry in &task.logs[start..] {
+                                let _ = store::append_log(
+                                    &task.id,
+                                    now_ms(),
+                                    entry.level.as_ref(),
+                                    entry.table.as_deref(),
+                                    entry.message.as_ref(),
+                                );
+                            }
+                            let total: u64 = task.progress.values().map(|p| p.rows).sum();
+                            let done: usize = task
+                                .progress
+                                .values()
+                                .filter(|p| p.status == "done")
+                                .count();
+                            let failed_t: usize = task
+                                .progress
+                                .values()
+                                .filter(|p| p.status == "failed")
+                                .count();
+                            let pjson = serde_json::to_string(&task.to_store_progress()).ok();
+                            store::record_task_finish_with_progress(
+                                &task.id,
+                                task.status.store_key(),
+                                total,
+                                done,
+                                failed_t,
+                                elapsed_ms,
+                                now_ms(),
+                                error,
+                                pjson.as_deref(),
+                            )
+                            .unwrap_or_else(|e| eprintln!("[store] 任务状态落库失败：{e}"));
+                        };
                     match &result {
                         Ok(Ok(r)) => {
                             task.status = if r.cancelled {
@@ -1520,7 +1693,7 @@ impl RowBridgeApp {
                                 table: None,
                                 message: msg.into(),
                             });
-                            finish(task, None, r.elapsed_ms);
+                            finish(task, persisted_logs, None, r.elapsed_ms);
                         }
                         Ok(Err(e)) => {
                             task.status = TaskStatus::Failed;
@@ -1531,12 +1704,22 @@ impl RowBridgeApp {
                                 table: None,
                                 message: format!("任务失败：{e}").into(),
                             });
-                            finish(task, Some(e), 0);
+                            finish(
+                                task,
+                                persisted_logs,
+                                Some(e),
+                                started_instant.elapsed().as_millis() as u64,
+                            );
                         }
                         Err(e) => {
                             task.status = TaskStatus::Failed;
                             task.error = Some(e.to_string());
-                            finish(task, Some(&task.error.clone().unwrap_or_default()), 0);
+                            finish(
+                                task,
+                                persisted_logs,
+                                Some(&task.error.clone().unwrap_or_default()),
+                                started_instant.elapsed().as_millis() as u64,
+                            );
                         }
                     }
                 }
@@ -1559,6 +1742,125 @@ impl RowBridgeApp {
                 }
                 // 同步过程中可能建了新库，刷新目标库列表，但不改动当前选择
                 this.refresh_schemas(DbSide::Dst, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 对已中断 / 已取消 / 失败的历史任务执行一键断点续跑（自动强制 Resume 且禁用清空目标表）。
+    pub(crate) fn resume_history_task(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(resume_cfg) = self
+            .tasks
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.resume_config.clone())
+        else {
+            self.status = Some((false, "该历史任务缺少续跑配置，无法一键续跑".into()));
+            return;
+        };
+
+        let Some(src_id) = resume_cfg.src_conn_id.as_deref() else {
+            self.status = Some((false, "该任务未关联已保存的源数据源，无法一键续跑".into()));
+            return;
+        };
+        let Some(dst_id) = resume_cfg.dst_conn_id.as_deref() else {
+            self.status = Some((false, "该任务未关联已保存的目标数据源，无法一键续跑".into()));
+            return;
+        };
+
+        let Some(src_conn) = connections::find(src_id) else {
+            self.status = Some((false, format!("找不到源数据源 '{src_id}'，无法续跑").into()));
+            return;
+        };
+        let Some(dst_conn) = connections::find(dst_id) else {
+            self.status = Some((false, format!("找不到目标数据源 '{dst_id}'，无法续跑").into()));
+            return;
+        };
+
+        if dst_conn.readonly {
+            let msg = format!(
+                "目标数据源「{}」已启用只读保护，禁止断点续跑写入",
+                dst_conn.name
+            );
+            self.status = Some((false, msg.clone().into()));
+            self.push_log("error", msg);
+            return;
+        }
+
+        let mut options = resume_cfg.options.clone();
+        options.cursor_start = CursorStart::Resume;
+        options.truncate_target = false;
+        options.latest_rows = None;
+
+        let mut tables = resume_cfg.tables.clone();
+        for t in &mut tables {
+            t.cursor_start = Some(CursorStart::Resume);
+            t.truncate_target = Some(false);
+            t.latest_rows = None;
+        }
+
+        let cfg = TaskConfig {
+            source: rowbridge_core::config::ConnConfig {
+                host: src_conn.host.clone(),
+                port: src_conn.port,
+                username: src_conn.username.clone(),
+                password: src_conn.password.clone(),
+                schema: Some(resume_cfg.source_schema.clone()),
+                use_tls: src_conn.use_tls,
+            },
+            target: rowbridge_core::config::ConnConfig {
+                host: dst_conn.host.clone(),
+                port: dst_conn.port,
+                username: dst_conn.username.clone(),
+                password: dst_conn.password.clone(),
+                schema: Some(resume_cfg.target_schema.clone()),
+                use_tls: dst_conn.use_tls,
+            },
+            tables,
+            options,
+        };
+
+        self.status = Some((true, format!("正在预检并断点续跑任务 [{id}]…").into()));
+        self.push_log("info", format!("发起一键断点续跑（来源任务 {id}）"));
+
+        let src_conn_id = Some(src_conn.id.clone());
+        let dst_conn_id = Some(dst_conn.id.clone());
+        let src_name = src_conn.name.clone();
+        let dst_name = dst_conn.name.clone();
+        let cfg_for_pf = cfg.clone();
+        let rx = ops::spawn(ops::run_preflight(cfg_for_pf));
+
+        cx.spawn(async move |this, cx| {
+            let result = rx.await.unwrap_or_else(|e| Err(format!("预检中断: {e}")));
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(report) => {
+                        if report.any_blocking_error()
+                            || !report.tables.iter().any(|t| t.syncable)
+                        {
+                            let msg = "断点续跑预检未通过，请检查表结构或目标连接状态";
+                            this.status = Some((false, msg.into()));
+                            this.push_log("error", msg);
+                        } else {
+                            this.launch_sync_task(
+                                cfg,
+                                report,
+                                src_conn_id,
+                                dst_conn_id,
+                                src_name,
+                                dst_name,
+                                false,
+                                cx,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("断点续跑预检失败：{e}");
+                        this.status = Some((false, msg.clone().into()));
+                        this.push_log("error", msg);
+                    }
+                }
                 cx.notify();
             });
         })
@@ -1764,48 +2066,139 @@ impl RowBridgeApp {
     }
 
     pub(crate) fn pause_task(&mut self, id: &str) {
+        let mut status_msg: Option<(bool, SharedString)> = None;
         if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
             if t.status == TaskStatus::Running {
-                t.pause.pause();
-                t.status = TaskStatus::Paused;
-                t.logs.push(TaskLogEntry {
-                    time: chrono::Local::now().format("%H:%M:%S").to_string().into(),
-                    level: "warn".into(),
-                    table: None,
-                    message: "任务已暂停".into(),
-                });
+                if t.is_external {
+                    match store::send_control_cmd(id, "pause") {
+                        Ok(()) => {
+                            t.logs.push(TaskLogEntry {
+                                time: chrono::Local::now().format("%H:%M:%S").to_string().into(),
+                                level: "warn".into(),
+                                table: None,
+                                message: "已下发暂停指令至外部进程，等待生效…".into(),
+                            });
+                            status_msg = Some((true, "已下发暂停指令至外部进程".into()));
+                        }
+                        Err(e) => {
+                            status_msg = Some((false, format!("下发暂停指令失败：{e}").into()));
+                        }
+                    }
+                } else {
+                    t.pause.pause();
+                    t.status = TaskStatus::Paused;
+                    t.logs.push(TaskLogEntry {
+                        time: chrono::Local::now().format("%H:%M:%S").to_string().into(),
+                        level: "warn".into(),
+                        table: None,
+                        message: "任务已暂停".into(),
+                    });
+                    let total: u64 = t.progress.values().map(|p| p.rows).sum();
+                    let done_c = t.progress.values().filter(|p| p.status == "done").count();
+                    let fail_c = t.progress.values().filter(|p| p.status == "failed").count();
+                    let pjson = serde_json::to_string(&t.to_store_progress()).ok();
+                    let _ = store::record_task_progress_snapshot(
+                        &t.id,
+                        "paused",
+                        total,
+                        done_c,
+                        fail_c,
+                        now_ms().saturating_sub(t.started_at_ms) as u64,
+                        pjson.as_deref(),
+                        now_ms(),
+                    );
+                }
             }
+        }
+        if let Some(s) = status_msg {
+            self.status = Some(s);
         }
     }
 
     pub(crate) fn resume_task(&mut self, id: &str) {
+        let mut status_msg: Option<(bool, SharedString)> = None;
         if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
             if t.status == TaskStatus::Paused {
-                t.pause.resume();
-                t.status = TaskStatus::Running;
-                t.logs.push(TaskLogEntry {
-                    time: chrono::Local::now().format("%H:%M:%S").to_string().into(),
-                    level: "info".into(),
-                    table: None,
-                    message: "任务恢复运行".into(),
-                });
+                if t.is_external {
+                    match store::send_control_cmd(id, "resume") {
+                        Ok(()) => {
+                            t.logs.push(TaskLogEntry {
+                                time: chrono::Local::now().format("%H:%M:%S").to_string().into(),
+                                level: "info".into(),
+                                table: None,
+                                message: "已下发恢复运行指令至外部进程…".into(),
+                            });
+                            status_msg = Some((true, "已下发恢复指令至外部进程".into()));
+                        }
+                        Err(e) => {
+                            status_msg = Some((false, format!("下发恢复指令失败：{e}").into()));
+                        }
+                    }
+                } else {
+                    t.pause.resume();
+                    t.status = TaskStatus::Running;
+                    t.logs.push(TaskLogEntry {
+                        time: chrono::Local::now().format("%H:%M:%S").to_string().into(),
+                        level: "info".into(),
+                        table: None,
+                        message: "任务恢复运行".into(),
+                    });
+                    let total: u64 = t.progress.values().map(|p| p.rows).sum();
+                    let done_c = t.progress.values().filter(|p| p.status == "done").count();
+                    let fail_c = t.progress.values().filter(|p| p.status == "failed").count();
+                    let pjson = serde_json::to_string(&t.to_store_progress()).ok();
+                    let _ = store::record_task_progress_snapshot(
+                        &t.id,
+                        "running",
+                        total,
+                        done_c,
+                        fail_c,
+                        now_ms().saturating_sub(t.started_at_ms) as u64,
+                        pjson.as_deref(),
+                        now_ms(),
+                    );
+                }
             }
+        }
+        if let Some(s) = status_msg {
+            self.status = Some(s);
         }
     }
 
     pub(crate) fn cancel_task(&mut self, id: &str) {
+        let mut status_msg: Option<(bool, SharedString)> = None;
         if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
             if t.is_active() {
-                t.cancel.cancel();
-                t.pause.resume();
-                t.status = TaskStatus::Cancelled;
-                t.logs.push(TaskLogEntry {
-                    time: chrono::Local::now().format("%H:%M:%S").to_string().into(),
-                    level: "warn".into(),
-                    table: None,
-                    message: "已发送取消请求".into(),
-                });
+                if t.is_external {
+                    match store::send_control_cmd(id, "cancel") {
+                        Ok(()) => {
+                            t.logs.push(TaskLogEntry {
+                                time: chrono::Local::now().format("%H:%M:%S").to_string().into(),
+                                level: "warn".into(),
+                                table: None,
+                                message: "已下发取消指令至外部进程，等待安全退出…".into(),
+                            });
+                            status_msg = Some((true, "已下发取消指令至外部进程".into()));
+                        }
+                        Err(e) => {
+                            status_msg = Some((false, format!("下发取消指令失败：{e}").into()));
+                        }
+                    }
+                } else {
+                    t.cancel.cancel();
+                    t.pause.resume();
+                    t.status = TaskStatus::Cancelled;
+                    t.logs.push(TaskLogEntry {
+                        time: chrono::Local::now().format("%H:%M:%S").to_string().into(),
+                        level: "warn".into(),
+                        table: None,
+                        message: "已发送取消请求".into(),
+                    });
+                }
             }
+        }
+        if let Some(s) = status_msg {
+            self.status = Some(s);
         }
     }
 
@@ -1813,8 +2206,12 @@ impl RowBridgeApp {
         if let Some(pos) = self.tasks.iter().position(|t| t.id == id) {
             let t = &self.tasks[pos];
             if t.is_active() {
-                t.cancel.cancel();
-                t.pause.resume();
+                if t.is_external {
+                    let _ = store::send_control_cmd(id, "cancel");
+                } else {
+                    t.cancel.cancel();
+                    t.pause.resume();
+                }
             }
             self.tasks.remove(pos);
             store::remove_task(id).unwrap_or_else(|e| eprintln!("[store] 删除任务记录失败：{e}"));
@@ -1864,8 +2261,9 @@ impl RowBridgeApp {
         }
     }
 
-    /// 启动时从 SQLite 恢复历史任务（只做展示，不带运行时控制）。
+    /// 启动时从 SQLite 恢复历史任务（先修复异常退出残留的僵尸任务）。
     pub(crate) fn load_history_tasks() -> Vec<SyncTask> {
+        let _ = store::reconcile_stale_tasks(now_ms(), 20_000);
         match store::recent_tasks(100) {
             Ok(rows) => rows.into_iter().map(SyncTask::from_summary).collect(),
             Err(e) => {
@@ -1875,9 +2273,10 @@ impl RowBridgeApp {
         }
     }
 
-    /// 增量同步 SQLite 中的外部任务（例如 MCP 进程新发起/正在执行/刚结束的任务）。
+    /// 增量同步 SQLite 中的外部任务（例如 MCP / CLI 进程新发起/正在执行/刚结束的任务）。
     /// 不覆盖当前窗口本地正在控制的任务，仅在数据变化时返回 `true`。
     pub(crate) fn sync_external_tasks(&mut self) -> bool {
+        let _ = store::reconcile_stale_tasks(now_ms(), 20_000);
         let Ok(rows) = store::recent_tasks(100) else {
             return false;
         };

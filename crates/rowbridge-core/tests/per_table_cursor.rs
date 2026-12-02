@@ -57,6 +57,7 @@ fn task_in(
         map_collation: None,
         filter: None,
         table_parallelism: None,
+        ..Default::default()
     }
 }
 

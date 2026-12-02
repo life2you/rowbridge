@@ -471,6 +471,7 @@ fn to_task_config(req: &RunRequest) -> Result<TaskConfig, String> {
             map_collation: None,
             filter: None,
             table_parallelism: None,
+            ..Default::default()
         })
         .collect();
     Ok(TaskConfig {

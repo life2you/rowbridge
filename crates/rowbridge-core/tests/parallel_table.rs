@@ -69,6 +69,7 @@ fn make_table(
         map_collation: None,
         filter: None,
         table_parallelism: tp,
+        ..Default::default()
     }
 }
 

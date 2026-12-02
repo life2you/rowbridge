@@ -4,10 +4,10 @@
 
 ## 核心特点
 
-- **免暴露密码**：直接按数据源名称或 ID 复用 `~/.RowBridge/connections.json`，`list_connections` 仅返回脱敏摘要，密码不进入模型上下文。
-- **先预检后执行**：`sync_tables` 启动前强制执行只读预检，发现阻塞错误（无单列整型主键、同物理表同步、缺列冲突等）直接拦截并返回完整预检报告。
-- **小表直出 / 大表不超时**：`sync_tables` 默认在 `wait_seconds`（默认 30s）内同步等待并返回完整报告；超时或显式设置 `background: true` 时自动保持后台运行，返回 `task_id` 供 `get_sync_task` 查询进度、`control_sync_task` 暂停/继续/取消。客户端提供 `_meta.progressToken` 时同步推送 `notifications/progress`。
-- **历史记录与 GUI 互通**：MCP 发起的同步任务自动落库到 `~/.RowBridge/rowbridge.db`，可在 `RowBridge.app` 历史面板回看，Agent 也可查询历史任务与日志。
+- **免暴露密码 & 只读连接硬防护**：直接按数据源名称或 ID 复用 `~/.RowBridge/connections.json`，`list_connections` 仅返回脱敏摘要；被标记为 `readonly: true` 的数据源（如生产只读库）在代码层强拦截，严禁作为 `target` 写入或同步结构。
+- **先预检后执行 & 同步后核验**：`sync_tables` 启动前强制执行只读预检，发现阻塞错误（无单列整型主键、同物理表同步、缺列冲突、目标只读等）直接拦截；同步完成后可用 `verify_sync` 做只读一致性核验（行数 + PK 边界 + 首尾采样逐列比对）。
+- **小表直出 / 大表不超时 / 脱离会话后台跑**：`sync_tables` 默认在 `wait_seconds`（默认 30s）内同步等待并返回完整报告；大表可设 `background: true` 或 `detach: true`（拉起独立后台子进程，关闭 Agent 会话不中断同步）。支持 `latest_rows` 快速抽最近 N 条与 `max_rows_per_sec` / `batch_delay_ms` 源库限速保护。
+- **全量进度与 GUI 双向协同**：MCP / CLI 发起的同步任务自动将逐表/分片实时进度、展示名、心跳与脱敏续跑配置落库到 `~/.RowBridge/rowbridge.db`，可在 `RowBridge.app`「进行中」面板实时查看各表进度并**直接暂停/继续/取消**外部任务，异常中断的任务支持自动标为「已中断」并**一键断点续跑**。
 - **可配置安全策略**：支持 `--read-only`、`--disable-truncate`、`--saved-connections-only`。
 
 ## 构建与安装
@@ -52,21 +52,22 @@ brew install --cask life2you/tap/rowbridge
 | `--saved-connections-only` | `ROWBRIDGE_MCP_SAVED_CONNECTIONS_ONLY` | `false` | 只允许引用 `~/.RowBridge/connections.json` 中已保存的数据源 |
 | `--default-wait-seconds <N>` | `ROWBRIDGE_MCP_DEFAULT_WAIT_SECONDS` | `30` | `sync_tables` 非后台模式默认等待秒数（`0..=300`），超时自动转后台 |
 
-## 工具列表
+## 工具列表（12 个）
 
 | 工具 | 只读 | 说明 |
 |---|---|---|
-| `list_connections` | 是 | 列出 `~/.RowBridge/connections.json` 中已保存的数据源（脱敏，无密码） |
+| `list_connections` | 是 | 列出 `~/.RowBridge/connections.json` 中已保存的数据源（脱敏，无密码，含 `readonly` 标记） |
 | `test_connection` | 是 | 测试连接连通性，返回数据库版本、MariaDB 标识、库数与 `max_allowed_packet` |
 | `list_schemas` | 是 | 列出非系统库与默认字符集/排序规则 |
 | `list_tables` | 是 | 列出表清单、估算行数、主键与可同步性（支持 `search`、`only_syncable`、`limit`） |
 | `describe_table` | 是 | 查看表完整列定义、主键、索引、触发器与可同步性诊断 |
-| `preflight_sync` | 是 | 对一批表做只读预检：校验兼容性、预计行数、建表/补列 DDL |
-| `sync_schema` | 否 | 纯 DDL 同步：自动建库、建表、已有表补齐缺失列（不搬运数据） |
-| `sync_tables` | 否 | 按主键分批同步数据，支持逐表覆盖配置、多线程主键分片、后台执行与超时转后台 |
-| `list_sync_tasks` | 是 | 列出当前 MCP 会话任务 + `~/.RowBridge/rowbridge.db` 历史任务 |
-| `get_sync_task` | 是 | 查询实时进度（逐表行数/游标/速率/分片进度）或历史任务摘要与日志 |
-| `control_sync_task` | 否 | 控制当前会话中的活跃任务：`pause` / `resume` / `cancel` |
+| `preflight_sync` | 是 | 对一批表做只读预检：校验兼容性、目标只读防护、预计行数、建表/补列 DDL 与 `latest_rows` 起点推导 |
+| `sync_schema` | 否 | 纯 DDL 同步：自动建库、建表、已有表补齐缺失列（不搬运数据），自动应用 8.0→5.7 兼容改写 |
+| `sync_tables` | 否 | 按主键分批同步数据，支持逐表覆盖、`latest_rows`、源库限速（`max_rows_per_sec`/`batch_delay_ms`）、多线程分片、`background` 与 `detach` 脱离进程执行 |
+| `verify_sync` | 是 | 同步后只读数据核验：对比源/目标表行数、`MIN/MAX(pk)` 与首尾确定性采样行的逐列值（绝不使用 `ORDER BY RAND()`） |
+| `list_sync_tasks` | 是 | 列出当前 MCP 会话任务 + `~/.RowBridge/rowbridge.db` 历史任务（自动识别异常退出的僵尸任务并标记 `interrupted`） |
+| `get_sync_task` | 是 | 查询实时进度（逐表行数/游标/速率/分片进度，支持进程内与脱离后台进程）或历史任务摘要与日志 |
+| `control_sync_task` | 否 | 控制活跃任务：`pause` / `resume` / `cancel`（支持本进程任务及跨进程脱离/CLI 任务） |
 
 ## 工具入参示例
 
@@ -97,20 +98,26 @@ brew install --cask life2you/tap/rowbridge
 }
 ```
 
-### 2. 大表后台同步与轮询
-
-调用 `sync_tables` 时设置 `"background": true`（或等待超过 `wait_seconds`），会立即返回 `task_id`：
+### 2. 大表脱离会话后台同步 + 源库限速 + 最近 N 条抽样
 
 ```json
 {
   "source": "测试源库",
   "target": "本地开发库",
   "source_schema": "shop",
-  "tables": [{ "table": "orders", "table_parallelism": 4 }],
-  "background": true
+  "tables": [
+    { "table": "orders", "latest_rows": 50000, "table_parallelism": 2 }
+  ],
+  "options": {
+    "max_rows_per_sec": 5000,
+    "batch_delay_ms": 50,
+    "compat_57_ddl": true
+  },
+  "detach": true
 }
 ```
 
 随后按需调用：
-- `get_sync_task({ "task_id": "mcp_task_..." })` 查看各表实时行数、游标、速率和日志；
-- `control_sync_task({ "task_id": "mcp_task_...", "action": "pause" | "resume" | "cancel" })` 控制任务。
+- `get_sync_task({ "task_id": "mcp_task_..." })` 查看各表实时行数、游标、速率、分片进度与日志（也可在 `RowBridge.app`「进行中」直接观察与暂停/取消）；
+- `control_sync_task({ "task_id": "mcp_task_...", "action": "pause" | "resume" | "cancel" })` 跨进程控制任务；
+- `verify_sync({ "source": "测试源库", "target": "本地开发库", "source_schema": "shop", "tables": ["orders"], "sample_size": 20 })` 在同步完成后做只读一致性校验。

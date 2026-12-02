@@ -147,6 +147,9 @@ pub struct TableTaskConfig {
     /// 本表建表时是否降级 collation；None 表示跟随全局 TaskOptions
     #[serde(default)]
     pub map_collation: Option<bool>,
+    /// 本表建表时是否启用 MySQL 8.0→5.7 额外 DDL 兼容改写（移除 INVISIBLE/CHECK）；None 跟随全局
+    #[serde(default)]
+    pub compat_57_ddl: Option<bool>,
     /// 本表同步出错时是否跳过并继续其它表；None 表示跟随全局 TaskOptions
     #[serde(default)]
     pub continue_on_error: Option<bool>,
@@ -156,6 +159,9 @@ pub struct TableTaskConfig {
     /// 本表独立的单表并行线程数；None 表示跟随全局 TaskOptions.table_parallelism。
     #[serde(default)]
     pub table_parallelism: Option<usize>,
+    /// 快捷抽样：仅同步源表按主键倒序的最新 N 条记录（引擎自动定位起始主键）；None 跟随全局。
+    #[serde(default)]
+    pub latest_rows: Option<u64>,
 }
 
 impl TableTaskConfig {
@@ -210,6 +216,11 @@ impl TableTaskConfig {
         self.map_collation.unwrap_or(global.map_collation)
     }
 
+    /// 解析本表实际生效的 8.0→5.7 DDL 兼容改写策略：表级优先，其次全局。
+    pub fn effective_compat_57_ddl(&self, global: &TaskOptions) -> bool {
+        self.compat_57_ddl.unwrap_or(global.compat_57_ddl)
+    }
+
     /// 解析本表实际生效的出错继续策略：表级优先，其次全局。
     pub fn effective_continue_on_error(&self, global: &TaskOptions) -> bool {
         self.continue_on_error.unwrap_or(global.continue_on_error)
@@ -222,6 +233,13 @@ impl TableTaskConfig {
             .max(1)
     }
 
+    /// 解析本表实际生效的最新 N 行快捷抽样数（表级优先，0 视作不启用）。
+    pub fn effective_latest_rows(&self, global: &TaskOptions) -> Option<u64> {
+        self.latest_rows
+            .or(global.latest_rows)
+            .filter(|&n| n > 0)
+    }
+
     /// 是否有表级覆盖设置。
     pub fn has_overrides(&self) -> bool {
         self.has_cursor_override()
@@ -230,15 +248,20 @@ impl TableTaskConfig {
             || self.strip_foreign_keys.is_some()
             || self.strip_auto_increment.is_some()
             || self.map_collation.is_some()
+            || self.compat_57_ddl.is_some()
             || self.continue_on_error.is_some()
             || self.dst_table.is_some()
             || self.filter.as_ref().is_some_and(|s| !s.trim().is_empty())
             || self.table_parallelism.is_some()
+            || self.latest_rows.is_some_and(|n| n > 0)
     }
 
     /// 是否有表级游标覆盖。
     pub fn has_cursor_override(&self) -> bool {
-        self.cursor_start.is_some() || self.start_id.is_some() || self.end_id.is_some()
+        self.cursor_start.is_some()
+            || self.start_id.is_some()
+            || self.end_id.is_some()
+            || self.latest_rows.is_some_and(|n| n > 0)
     }
 }
 
@@ -302,6 +325,9 @@ pub struct TaskOptions {
     /// 建表时做 collation 降级映射
     #[serde(default = "default_true")]
     pub map_collation: bool,
+    /// 建表时自动处理 MySQL 8.0→5.7 常见不兼容语法（INVISIBLE、CHECK 等）
+    #[serde(default = "default_true")]
+    pub compat_57_ddl: bool,
     /// 目标表已存在但缺少源表列时，开始同步前自动 ALTER TABLE ADD COLUMN
     #[serde(default = "default_true")]
     pub add_missing_columns: bool,
@@ -321,6 +347,15 @@ pub struct TaskOptions {
     /// 写入失败的重试次数
     #[serde(default = "default_retries")]
     pub max_retries: u32,
+    /// 全局最新 N 行快捷抽样（None 或 0 表示不启用）
+    #[serde(default)]
+    pub latest_rows: Option<u64>,
+    /// 限速保护：每张表总吞吐上限（行/秒；None 或 0 表示不限速）
+    #[serde(default)]
+    pub max_rows_per_sec: Option<u64>,
+    /// 限速保护：每批写入完成后的主动休眠毫秒数（默认 0）
+    #[serde(default)]
+    pub batch_delay_ms: u64,
 }
 
 fn default_parallelism() -> usize {
@@ -359,12 +394,16 @@ impl Default for TaskOptions {
             strip_foreign_keys: true,
             strip_auto_increment: true,
             map_collation: true,
+            compat_57_ddl: true,
             add_missing_columns: true,
             disable_foreign_key_checks: false,
             truncate_target: false,
             relax_sql_mode: false,
             continue_on_error: true,
             max_retries: default_retries(),
+            latest_rows: None,
+            max_rows_per_sec: None,
+            batch_delay_ms: 0,
         }
     }
 }
@@ -430,8 +469,10 @@ mod tests {
             strip_auto_increment: None,
             strip_foreign_keys: None,
             map_collation: None,
+            compat_57_ddl: None,
             filter: None,
             table_parallelism: None,
+            latest_rows: None,
         }
     }
 

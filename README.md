@@ -36,18 +36,18 @@ LIMIT ?                 -- 必须
 
 | 能力 | 说明 |
 |---|---|
-| 连接管理 | 数据源可命名保存，下拉直接切换；密码存 macOS 钥匙串，配置存 `~/.RowBridge/` |
+| 连接管理 | 数据源可命名保存，下拉直接切换；支持「只读保护」硬拦截（GUI / MCP / CLI 均禁止写入只读目标）；配置存 `~/.RowBridge/` |
 | 库表浏览 | 库 → 表，显示主键、行数估算，不兼容的表置灰并说明原因 |
-| 结构预检 | 主键合法性、列兼容性、collation 差异、目标缺列、触发器 |
-| 自动建表 | `SHOW CREATE TABLE` → 改写 → 执行，改写细节可视化 |
+| 结构预检 | 主键合法性、列兼容性、collation 差异、目标缺列、触发器、5.7 语法兼容改写预览 |
+| 自动建表 | `SHOW CREATE TABLE` → 改写 → 执行（支持 8.0→5.7 自动剥离 `INVISIBLE` / `CHECK` / `ENCRYPTION` 与 collation 降级） |
 | 缺列自动补 | 目标表比源表少列时，开始同步前按实时结构 `ALTER TABLE ADD COLUMN`（列顺序对齐源表），可在高级选项关闭 |
-| 分批同步 | 自适应批大小、占位符上限、包大小预算、单行降级 |
-| 逐表游标 | 每张表可单独设全量/续传/自定义区间，不设则跟随全局 |
-| 多表并行 | 可配并发数（默认 2） |
-| 实时进度 | 每表行数/游标/速率，逐条日志 |
-| 取消 | 随时停止，已同步的进度保留 |
-| 断点续跑 | 从目标 `MAX(id)` 继续 |
-| 任务历史 | SQLite 持久化任务摘要与日志（`~/.RowBridge/rowbridge.db`），重启后「进行中」列表恢复历史任务 |
+| 分批同步与限速 | 自适应批大小、占位符上限、包大小预算、单行降级；支持 `latest_rows` 抽最近 N 条与 `max_rows_per_sec` / `batch_delay_ms` 源库限速 |
+| 逐表游标 | 每张表可单独设全量/续传/自定义区间/最近 N 条，不设则跟随全局 |
+| 多表/单表并行 | 可配表级并发（默认 2）与单表主键区间多线程分片 |
+| 实时进度与跨进程管控 | 每表与分片行数/游标/速率，GUI「进行中」实时展示并可直接暂停/继续/取消 MCP 与 CLI 外部任务 |
+| 断点续跑与僵尸治理 | 自动识别异常退出的进程并标为「已中断」，支持在界面「一键续跑」从目标 `MAX(id)` 继续 |
+| 一致性核验 | `verify_sync`（MCP）与 `rowbridge-cli verify` 支持只读行数、`MIN/MAX(pk)` 与首尾采样逐列比对 |
+| 任务历史 | SQLite 持久化任务摘要、逐表快照、续跑配置与日志（`~/.RowBridge/rowbridge.db`） |
 
 ### 逐表游标
 
@@ -84,8 +84,9 @@ LIMIT ?                 -- 必须
 | 删掉 `AUTO_INCREMENT=12345` | 否则目标表从源表当前值起跳，主键留大段空洞 |
 | 删掉外键约束（可关） | 被引用表可能还没建，直接报 1215/1824 |
 | collation 降级（可关） | 8.0 的 `utf8mb4_0900_ai_ci` 在 5.7/MariaDB 上建表失败 |
+| MySQL 5.7 语法兼容（`compat_57_ddl`，默认开） | 自动剥离 8.0 专属的 `/*!80023 INVISIBLE */` / `INVISIBLE`、表级 `CONSTRAINT ... CHECK (...)` 与 `/*!80016 ENCRYPTION=... */` 提示 |
 
-低版本不支持的语法（`CHECK`、函数索引、`DEFAULT (expr)`、`INVISIBLE`）会检测并警告，但不擅自改。
+其余无法安全自动改写的 8.0 语法（如函数索引、`DEFAULT (expr)`）会检测并给出清晰告警。
 
 ## 最小权限
 
@@ -117,6 +118,7 @@ GRANT SELECT, INSERT, UPDATE, CREATE ON db_b.* TO 'user'@'host';
       "username": "reader",
       "password": "your-password",
       "use_tls": false,
+      "readonly": true,
       "last_schema": "orders"
     }
   ]
@@ -190,17 +192,24 @@ cargo build -p rowbridge-core --bins
 
 # 断点续跑
 ./target/debug/rowbridge-cli ... sync --from db_a --to db_b --table big --cursor resume
+
+# 仅抽最新 5000 行并限速保护源库（同时落库到 rowbridge.db，可在 GUI 中实时观测和暂停/取消）
+./target/debug/rowbridge-cli ... sync --from db_a --to db_b --table orders \
+  --latest-rows 5000 --max-rows-per-sec 2000 --batch-delay-ms 50
+
+# 同步后只读数据核验（行数 + PK 边界 + 首尾采样逐列比对）
+./target/debug/rowbridge-cli ... verify --from db_a --to db_b --table orders --sample-size 20
 ```
 
 ### MCP Server（供 AI Agent 调用）
 
-项目内置独立的 MCP stdio 服务端 `rowbridge-mcp`（位于 `crates/rowbridge-mcp`），可供 Antigravity、Claude Code、Claude Desktop、Cursor 等 Agent 客户端直接调用数据源探测、只读预检、表结构同步、分批数据同步及后台任务管控。
+项目内置独立的 MCP stdio 服务端 `rowbridge-mcp`（位于 `crates/rowbridge-mcp`），提供 12 个工具供 Antigravity、Claude Code、Codex、Pi、Cursor 等 Agent 客户端调用数据源探测、只读预检、表结构同步、分批数据同步（支持脱离会话后台跑与源库限速）、同步后核验及跨进程任务管控。
 
 ```bash
 # 构建 MCP Server
 cargo build -p rowbridge-mcp --release
 
-# 随 .app 一起打包时也会自动产出到 RowBridge.app/Contents/MacOS/rowbridge-mcp
+# 随 .app 一起打包时会自动产出 RowBridge.app/Contents/MacOS/{rowbridge-mcp,rowbridge-cli}
 ./scripts/bundle-gpui.sh --release --install
 ```
 

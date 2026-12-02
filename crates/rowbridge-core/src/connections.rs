@@ -24,6 +24,9 @@ pub struct SavedConnection {
     /// 这个数据源最近一次用的库，重新选中时自动带上
     #[serde(default)]
     pub last_schema: Option<String>,
+    /// 只读保护：为 true 时禁止作为同步目标写入（代码层硬拦截，防误写生产只读库）
+    #[serde(default)]
+    pub readonly: bool,
 }
 
 impl SavedConnection {
@@ -48,6 +51,7 @@ impl SavedConnection {
             "username": self.username,
             "use_tls": self.use_tls,
             "last_schema": self.last_schema,
+            "readonly": self.readonly,
         })
     }
 }
@@ -155,10 +159,20 @@ mod tests {
             password: "root123".into(),
             use_tls: false,
             last_schema: None,
+            readonly: true,
         };
         let json = serde_json::to_string_pretty(&c).unwrap();
         assert!(json.contains("root123"), "密码必须在 JSON 里: {json}");
         let back: SavedConnection = serde_json::from_str(&json).unwrap();
         assert_eq!(back.password, "root123");
+        assert!(back.readonly);
+
+        // 兼容老 JSON（无 readonly 字段时默认 false）
+        let legacy: SavedConnection = serde_json::from_str(
+            r#"{"id":"l1","name":"legacy","host":"127.0.0.1","port":3306,"username":"u","password":"p"}"#,
+        )
+        .unwrap();
+        assert!(!legacy.readonly);
+        assert_eq!(legacy.safe_summary()["readonly"], false);
     }
 }

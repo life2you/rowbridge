@@ -68,6 +68,7 @@ fn table(src_db: &str, dst_db: &str) -> TableTaskConfig {
         map_collation: None,
         filter: None,
         table_parallelism: None,
+        ..Default::default()
     }
 }
 

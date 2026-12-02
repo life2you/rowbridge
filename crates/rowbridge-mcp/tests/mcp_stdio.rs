@@ -130,7 +130,7 @@ fn stdio_initialize_tools_and_redacted_connections() {
     assert_eq!(responses[0]["result"]["protocolVersion"], "2025-06-18");
 
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
     for t in tools {
         assert!(t["name"].is_string());
         assert!(t["description"].is_string());
@@ -238,7 +238,7 @@ fn stdio_policy_guards_block_restricted_operations() {
         ],
     );
     let ro_tools = ro_responses[0]["result"]["tools"].as_array().unwrap();
-    assert_eq!(ro_tools.len(), 8);
+    assert_eq!(ro_tools.len(), 9);
     assert!(ro_tools.iter().all(|t| t["name"] != "sync_tables"));
     assert_eq!(ro_responses[1]["result"]["isError"], true);
     assert!(ro_responses[1]["result"]["structuredContent"]["error"]
@@ -352,6 +352,116 @@ fn stdio_reads_sqlite_task_history_and_logs() {
     // 历史任务不在当前活跃会话中，控制应报错
     let r3 = responses.iter().find(|r| r["id"] == 3).unwrap();
     assert_eq!(r3["result"]["isError"], true);
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn stdio_readonly_target_connection_is_hard_blocked() {
+    let home = make_temp_home("readonly-conn");
+    let conns_json = json!({
+        "connections": [
+            {
+                "id": "conn_ro",
+                "name": "生产只读库",
+                "host": "127.0.0.1",
+                "port": 3307,
+                "username": "reader",
+                "password": "secret",
+                "use_tls": false,
+                "readonly": true,
+                "last_schema": "erp"
+            },
+            {
+                "id": "conn_rw",
+                "name": "测试目标库",
+                "host": "127.0.0.1",
+                "port": 3308,
+                "username": "writer",
+                "password": "secret",
+                "use_tls": false,
+                "readonly": false,
+                "last_schema": "erp"
+            }
+        ]
+    });
+    std::fs::write(
+        home.join(".RowBridge/connections.json"),
+        serde_json::to_string_pretty(&conns_json).unwrap(),
+    )
+    .unwrap();
+
+    let responses = run_mcp_session(
+        &home,
+        &["--saved-connections-only"],
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_connections",
+                    "arguments": {}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "sync_tables",
+                    "arguments": {
+                        "source": "conn_rw",
+                        "target": "conn_ro",
+                        "source_schema": "erp",
+                        "tables": ["orders"]
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "sync_schema",
+                    "arguments": {
+                        "source": "conn_rw",
+                        "target": "conn_ro",
+                        "source_schema": "erp",
+                        "tables": ["orders"]
+                    }
+                }
+            }),
+        ],
+    );
+
+    let r1 = responses.iter().find(|r| r["id"] == 1).unwrap();
+    assert_eq!(r1["result"]["isError"], false);
+    let conns = r1["result"]["structuredContent"]["connections"]
+        .as_array()
+        .unwrap();
+    let ro = conns.iter().find(|c| c["id"] == "conn_ro").unwrap();
+    assert_eq!(ro["readonly"], true);
+
+    let r2 = responses.iter().find(|r| r["id"] == 2).unwrap();
+    assert_eq!(r2["result"]["isError"], true);
+    assert!(
+        r2["result"]["structuredContent"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("只读保护"),
+        "sync_tables 必须拦截只读目标连接: {r2}"
+    );
+
+    let r3 = responses.iter().find(|r| r["id"] == 3).unwrap();
+    assert_eq!(r3["result"]["isError"], true);
+    assert!(
+        r3["result"]["structuredContent"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("只读保护"),
+        "sync_schema 必须拦截只读目标连接: {r3}"
+    );
 
     let _ = std::fs::remove_dir_all(&home);
 }

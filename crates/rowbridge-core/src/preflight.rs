@@ -268,6 +268,7 @@ async fn check_table(
     let eff_strip_ai = task.effective_strip_auto_increment(options);
     let eff_strip_fk = task.effective_strip_foreign_keys(options);
     let eff_map_collation = task.effective_map_collation(options);
+    let eff_compat_57_ddl = task.effective_compat_57_ddl(options);
 
     if !target_rows_exists {
         needs_create_table = true;
@@ -281,6 +282,7 @@ async fn check_table(
                     strip_auto_increment: eff_strip_ai,
                     strip_foreign_keys: eff_strip_fk,
                     map_collation: eff_map_collation,
+                    compat_57_ddl: eff_compat_57_ddl,
                     target_version: dst_ver,
                     target_is_mariadb: dst_is_mariadb,
                 },
@@ -471,13 +473,61 @@ async fn check_table(
         ));
     }
 
-    let start_id = task
+    let mut cursor_start = cursor_start;
+    let mut start_id = task
         .effective_start_id(options)
         .filter(|s| !s.trim().is_empty());
     let end_id = task
         .effective_end_id(options)
         .filter(|s| !s.trim().is_empty());
     let filter = task.effective_filter();
+    let latest_rows = task.effective_latest_rows(options);
+
+    // 快捷抽样 latest_rows：按主键倒序定位第 N 条记录的主键作为 Custom 起点（走主键索引，不回表）。
+    if let Some(n) = latest_rows {
+        if start_id.is_some() {
+            checks.push(Check::warn(
+                "latest_rows_ignored",
+                "已同时指定 start_id 与 latest_rows，优先使用显式 start_id",
+            ));
+        } else if let (true, Some(pk)) = (syncable_pk, pk_name.as_deref()) {
+            match resolve_latest_start_pk(
+                src,
+                &task.src_schema,
+                &task.table,
+                pk,
+                pk_unsigned,
+                end_id.as_deref(),
+                filter.as_deref(),
+                n,
+                src_is_mariadb,
+            )
+            .await
+            {
+                Ok(Some(resolved)) => {
+                    cursor_start = crate::config::CursorStart::Custom;
+                    start_id = Some(resolved.clone());
+                    checks.push(Check::info(
+                        "latest_rows_resolved",
+                        format!("最新 {n} 条抽样已自动定位起始游标：{pk} >= {resolved}"),
+                    ));
+                }
+                Ok(None) => {
+                    cursor_start = crate::config::CursorStart::Full;
+                    checks.push(Check::info(
+                        "latest_rows_full",
+                        format!("源表满足条件行数不超过 {n} 条，将全量同步"),
+                    ));
+                }
+                Err(e) => {
+                    checks.push(Check::warn(
+                        "latest_rows_failed",
+                        format!("定位最新 {n} 条起始主键失败（{e}），将按原游标策略同步"),
+                    ));
+                }
+            }
+        }
+    }
 
     // 自定义游标填错了会静默同步 0 行，这里提前点破。
     if cursor_start == crate::config::CursorStart::Custom {
@@ -1044,6 +1094,59 @@ async fn read_max_pk(
         None | Some(mysql_async::Value::NULL) => None,
         Some(v) => Some(crate::value::value_to_display(&v)),
     })
+}
+
+/// 按主键倒序 `LIMIT 1 OFFSET (n - 1)` 定位最新 N 条的起始主键值（闭区间 `pk >= start_pk`）。
+#[allow(clippy::too_many_arguments)]
+async fn resolve_latest_start_pk(
+    src: &mut mysql_async::Conn,
+    schema: &str,
+    table: &str,
+    pk: &str,
+    pk_unsigned: bool,
+    end_id: Option<&str>,
+    filter: Option<&str>,
+    latest_rows: u64,
+    is_mariadb: bool,
+) -> Result<Option<String>> {
+    use mysql_async::prelude::*;
+    if latest_rows == 0 {
+        return Ok(None);
+    }
+    let tbl = qualified(schema, table);
+    let pkq = crate::value::quote_ident(pk);
+    let mut conds = Vec::new();
+    let mut params = Vec::new();
+    if let Some(e) = end_id.filter(|s| !s.trim().is_empty()) {
+        let v = crate::value::parse_cursor_value(e, pk_unsigned)?;
+        conds.push(format!("{pkq} <= ?"));
+        params.push(v);
+    }
+    if let Some(f) = filter.filter(|s| !s.trim().is_empty()) {
+        conds.push(format!("({f})"));
+    }
+    let where_clause = if conds.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", conds.join(" AND "))
+    };
+    let offset = latest_rows.saturating_sub(1);
+    let sql = format!(
+        "SELECT {pkq} FROM {tbl}{where_clause} ORDER BY {pkq} DESC LIMIT 1 OFFSET {offset}"
+    );
+    let applied = apply_stmt_timeout(src, is_mariadb, 8_000).await;
+    let res: std::result::Result<Option<mysql_async::Row>, _> = src
+        .exec_first(sql, mysql_async::Params::Positional(params))
+        .await;
+    if applied {
+        let _ = apply_stmt_timeout(src, is_mariadb, 0).await;
+    }
+    let row = res?;
+    Ok(row
+        .and_then(|mut r| r.take::<Option<mysql_async::Value>, _>(0))
+        .flatten()
+        .filter(|v| !matches!(v, mysql_async::Value::NULL))
+        .map(|v| crate::value::value_to_display(&v)))
 }
 
 #[cfg(test)]

@@ -72,7 +72,11 @@ impl RowBridgeApp {
         let saved_list = self.saved.clone();
 
         let display_label = if let Some(conn) = current_conn {
-            conn.name.clone()
+            if conn.readonly {
+                format!("{} [只读]", conn.name)
+            } else {
+                conn.name.clone()
+            }
         } else {
             "选择数据源…".to_string()
         };
@@ -96,10 +100,13 @@ impl RowBridgeApp {
                     let name = conn.name.clone();
                     let addr = format!("{}:{}", conn.host, conn.port);
                     let checked = current_saved_id.as_deref() == Some(&id);
+                    let disabled = side == DbSide::Dst && conn.readonly;
+                    let ro_tag = if conn.readonly { " [只读]" } else { "" };
                     let view_entity = view_entity.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(format!("{name} ({addr})"))
+                        PopupMenuItem::new(format!("{name}{ro_tag} ({addr})"))
                             .checked(checked)
+                            .disabled(disabled)
                             .on_click(move |_, window, cx| {
                                 view_entity.update(cx, |this, cx| {
                                     this.pick_saved(side, &id, window, cx);
@@ -139,6 +146,14 @@ impl RowBridgeApp {
                 ),
         );
         col = col.child(dropdown);
+        if side == DbSide::Dst && self.dst_is_readonly() {
+            col = col.child(
+                div()
+                    .text_xs()
+                    .text_color(danger)
+                    .child("已启用只读保护：禁止写入或同步表结构"),
+            );
+        }
         if let Some((false, err)) = &panel.note {
             col = col.child(
                 div()
@@ -504,7 +519,10 @@ impl RowBridgeApp {
                 .into_any_element()
         };
 
-        let schema_btn_label = if self.syncing_schema {
+        let dst_ro = self.dst_is_readonly();
+        let schema_btn_label = if dst_ro {
+            "目标只读，禁止同步结构".to_string()
+        } else if self.syncing_schema {
             "同步结构中…".to_string()
         } else if !has_schema_work {
             if self.report.is_some() {
@@ -549,7 +567,7 @@ impl RowBridgeApp {
                     .outline()
                     .icon(IconName::Replace)
                     .label(schema_btn_label)
-                    .disabled(!has_schema_work || self.syncing_schema)
+                    .disabled(dst_ro || !has_schema_work || self.syncing_schema)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.do_sync_schema(cx);
                         cx.notify();
@@ -623,6 +641,9 @@ impl RowBridgeApp {
         }
         if self.missing_target_schema().is_some() {
             route = route.child(chip("目标库待创建", warning, accent));
+        }
+        if self.dst_is_readonly() {
+            route = route.child(chip("目标只读保护", cx.theme().danger, accent));
         }
         head = head.child(route).child(div().flex_1());
 

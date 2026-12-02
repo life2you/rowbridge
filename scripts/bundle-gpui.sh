@@ -35,15 +35,17 @@ VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
 
 BIN="$REPO_ROOT/target/$PROFILE/rowbridge-gpui"
 MCP_BIN="$REPO_ROOT/target/$PROFILE/rowbridge-mcp"
+CLI_BIN="$REPO_ROOT/target/$PROFILE/rowbridge-cli"
 if [[ "$PROFILE" == "release" ]]; then
-  echo "==> 构建 release 二进制（rowbridge-gpui + rowbridge-mcp）"
-  cargo build -p rowbridge-gpui -p rowbridge-mcp --release
+  echo "==> 构建 release 二进制（rowbridge-gpui + rowbridge-mcp + rowbridge-cli）"
+  cargo build -p rowbridge-gpui -p rowbridge-mcp -p rowbridge-core --bin rowbridge-gpui --bin rowbridge-mcp --bin rowbridge-cli --release
 else
-  echo "==> 构建 debug 二进制（rowbridge-gpui + rowbridge-mcp）"
-  cargo build -p rowbridge-gpui -p rowbridge-mcp
+  echo "==> 构建 debug 二进制（rowbridge-gpui + rowbridge-mcp + rowbridge-cli）"
+  cargo build -p rowbridge-gpui -p rowbridge-mcp -p rowbridge-core --bin rowbridge-gpui --bin rowbridge-mcp --bin rowbridge-cli
 fi
 [[ -x "$BIN" ]] || { echo "找不到二进制: $BIN" >&2; exit 1; }
 [[ -x "$MCP_BIN" ]] || { echo "找不到二进制: $MCP_BIN" >&2; exit 1; }
+[[ -x "$CLI_BIN" ]] || { echo "找不到二进制: $CLI_BIN" >&2; exit 1; }
 
 APP="$REPO_ROOT/dist-gpui/RowBridge.app"
 echo "==> 组装 $APP"
@@ -51,8 +53,9 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 # 可执行文件名即 Dock / Cmd-Tab / 菜单栏显示的名字，改成 RowBridge
 cp "$BIN" "$APP/Contents/MacOS/RowBridge"
-# 随 .app 一并分发 MCP Server 二进制，供 Homebrew binary 链接或本地 Agent 直接调用
+# 随 .app 一并分发 MCP Server 与 CLI 二进制，供 Homebrew binary 链接或本地直接调用
 cp "$MCP_BIN" "$APP/Contents/MacOS/rowbridge-mcp"
+cp "$CLI_BIN" "$APP/Contents/MacOS/rowbridge-cli"
 cp src-tauri/icons/icon.icns "$APP/Contents/Resources/icon.icns"
 
 cat > "$APP/Contents/Info.plist" <<PLIST

@@ -1136,10 +1136,26 @@ async fn plan_table_shards(
     sink: &EventSink,
 ) -> Result<Vec<ShardSpec>> {
     let eff_threads = table_cfg.effective_table_parallelism(opts);
-    let eff_cursor_start = table_cfg.effective_cursor_start(opts);
-    let eff_start_id = table_cfg
-        .effective_start_id(opts)
-        .filter(|s| !s.trim().is_empty());
+    // 若启用了 latest_rows，预检阶段已将起点解析到 pf.cursor_start / pf.start_id，直接复用。
+    let (eff_cursor_start, eff_start_id) =
+        if table_cfg.effective_latest_rows(opts).is_some()
+            && table_cfg
+                .effective_start_id(opts)
+                .filter(|s| !s.trim().is_empty())
+                .is_none()
+        {
+            (
+                pf.cursor_start,
+                pf.start_id.clone().filter(|s| !s.trim().is_empty()),
+            )
+        } else {
+            (
+                table_cfg.effective_cursor_start(opts),
+                table_cfg
+                    .effective_start_id(opts)
+                    .filter(|s| !s.trim().is_empty()),
+            )
+        };
     let eff_end_id = table_cfg
         .effective_end_id(opts)
         .filter(|s| !s.trim().is_empty());
@@ -1579,6 +1595,23 @@ async fn sync_shard(
                     });
                 }
                 break;
+            }
+        }
+
+        // 限速与批次间隔保护（防止大表同步打高生产只读库 CPU / IOPS）
+        let mut throttle_ms = opts.batch_delay_ms;
+        if let Some(max_rps) = opts.max_rows_per_sec.filter(|&v| v > 0) {
+            let shard_rps = (max_rps / (spec.total as u64).max(1)).max(1);
+            let target_ms = ((returned as f64) * 1000.0 / (shard_rps as f64)).ceil() as u64;
+            let spent_ms = start.elapsed().as_millis() as u64;
+            if target_ms > spent_ms {
+                throttle_ms = throttle_ms.max(target_ms - spent_ms);
+            }
+        }
+        if throttle_ms > 0 {
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(Error::Cancelled),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(throttle_ms)) => {}
             }
         }
 

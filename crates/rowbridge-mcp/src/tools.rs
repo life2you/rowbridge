@@ -9,13 +9,14 @@ use rowbridge_core::connections;
 use rowbridge_core::engine;
 use rowbridge_core::introspect;
 use rowbridge_core::preflight;
+use rowbridge_core::verify::{self, VerifyTableSpec};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::conn::{conn_ref_schema, resolve_conn, ConnRef};
 use crate::protocol::{tool_err, tool_ok, ToolAnnotations, ToolDefinition};
-use crate::tasks::{ProgressReporter, TaskManager};
+use crate::tasks::{ProgressReporter, SpawnSyncParams, TaskManager};
 
 /// MCP 服务端运行时策略配置。
 #[derive(Debug, Clone)]
@@ -49,9 +50,10 @@ pub fn server_instructions(policy: &ServerPolicy) -> String {
         "1. 调用 list_connections 查看 ~/.RowBridge/connections.json 中已保存的数据源（无需暴露密码）。".to_string(),
         "2. 调用 list_schemas / list_tables / describe_table 确认库、表与单列整型主键兼容性。".to_string(),
         "3. 执行写入前，务必先调用 preflight_sync 做只读预检，查看兼容性检查项、预计行数与建表/补列 DDL。".to_string(),
-        "4. 如只需建库/建表/补列，调用 sync_schema；如需搬运数据，调用 sync_tables。".to_string(),
-        "5. 大表同步时，sync_tables 可设 background=true 或在 wait_seconds 超时后自动转后台并返回 task_id；随后通过 get_sync_task 查进度、control_sync_task 暂停/继续/取消。".to_string(),
-        "安全提醒：写入默认使用幂等 UPSERT（断点续跑使用 cursor_start='resume'）；truncate_target=true 会先 TRUNCATE 目标表，请务必先与用户确认后再开启。".to_string(),
+        "4. 如只需建库/建表/补列，调用 sync_schema；如需搬运数据，调用 sync_tables（支持 latest_rows 快捷抽样最新 N 行、max_rows_per_sec/batch_delay_ms 限速保护生产只读库）。".to_string(),
+        "5. 大表同步时，sync_tables 可设 background=true 或 detach=true（脱离当前 Agent 会话在独立子进程持续运行，关闭对话不中断）；随后通过 get_sync_task 查进度、control_sync_task 暂停/继续/取消，也可在 RowBridge.app「进行中」直接实时查看与管控。".to_string(),
+        "6. 同步完成后，可调用 verify_sync 比对源/目标表行数、MIN/MAX 主键与抽样行逐列一致性。".to_string(),
+        "安全提醒：已开启 readonly=true 的只读数据源在代码层硬拦截写入；写入默认使用幂等 UPSERT（断点续跑使用 cursor_start='resume'）；truncate_target=true 会先 TRUNCATE 目标表，请务必先与用户确认后再开启。".to_string(),
     ];
     if policy.read_only {
         lines.push("当前服务端处于只读模式（--read-only），仅开放查询与预检工具。".to_string());
@@ -108,8 +110,10 @@ pub fn list_tool_definitions(policy: &ServerPolicy) -> Vec<ToolDefinition> {
                         "strip_foreign_keys": { "type": "boolean", "description": "自动建表时是否剥离外键约束" },
                         "strip_auto_increment": { "type": "boolean", "description": "自动建表时是否移除 AUTO_INCREMENT= 初始值" },
                         "map_collation": { "type": "boolean", "description": "自动建表时是否做高版本 collation 降级映射" },
+                        "compat_57_ddl": { "type": "boolean", "description": "目标为 MySQL 5.7 时是否自动移除 8.0 独有 INVISIBLE/CHECK 语法" },
                         "continue_on_error": { "type": "boolean", "description": "本表出错时是否继续同步其它表" },
-                        "table_parallelism": { "type": "integer", "minimum": 1, "maximum": 32, "description": "单表主键分片并行线程数（默认跟随全局）" }
+                        "table_parallelism": { "type": "integer", "minimum": 1, "maximum": 32, "description": "单表主键分片并行线程数（默认跟随全局）" },
+                        "latest_rows": { "type": "integer", "minimum": 1, "description": "快捷抽样：仅同步源表按主键倒序的最新 N 条记录（引擎自动定位起点主键）" }
                     },
                     "additionalProperties": false
                 }
@@ -130,17 +134,21 @@ pub fn list_tool_definitions(policy: &ServerPolicy) -> Vec<ToolDefinition> {
             "write_mode": { "type": "string", "enum": ["upsert", "insert_ignore", "insert"], "default": "upsert", "description": "写入冲突策略（默认 upsert 幂等可重跑）" },
             "start_id": { "type": "string", "description": "全局自定义起始主键值（闭区间 >=）" },
             "end_id": { "type": "string", "description": "全局结束主键值（闭区间 <=）" },
+            "latest_rows": { "type": "integer", "minimum": 1, "description": "全局快捷抽样：仅同步各表最新 N 条记录" },
             "create_table": { "type": "boolean", "default": true, "description": "目标表不存在时是否自动建表" },
             "create_database": { "type": "boolean", "default": true, "description": "目标库不存在时是否自动建库" },
             "strip_foreign_keys": { "type": "boolean", "default": true, "description": "建表时剥离外键约束" },
             "strip_auto_increment": { "type": "boolean", "default": true, "description": "建表时移除 AUTO_INCREMENT= 选项" },
             "map_collation": { "type": "boolean", "default": true, "description": "建表时降级高版本 collation（如 utf8mb4_0900_ai_ci）" },
+            "compat_57_ddl": { "type": "boolean", "default": true, "description": "目标为 MySQL 5.7 时自动移除 INVISIBLE/CHECK 等 8.0 独有建表语法" },
             "add_missing_columns": { "type": "boolean", "default": true, "description": "目标表比源表少列时同步前自动 ALTER TABLE ADD COLUMN" },
             "disable_foreign_key_checks": { "type": "boolean", "default": false, "description": "目标会话级关闭 foreign_key_checks=0" },
             "truncate_target": { "type": "boolean", "default": false, "description": "同步前清空目标表 TRUNCATE TABLE（高危操作）" },
             "relax_sql_mode": { "type": "boolean", "default": false, "description": "目标会话级放宽 sql_mode=''（兼容零日期等历史数据）" },
             "continue_on_error": { "type": "boolean", "default": true, "description": "单表失败时是否继续其它表" },
-            "max_retries": { "type": "integer", "minimum": 0, "maximum": 20, "default": 3, "description": "网络抖动/死锁重试次数" }
+            "max_retries": { "type": "integer", "minimum": 0, "maximum": 20, "default": 3, "description": "网络抖动/死锁重试次数" },
+            "max_rows_per_sec": { "type": "integer", "minimum": 1, "description": "生产保护限速：每张表吞吐上限（行/秒，不填表示不限速）" },
+            "batch_delay_ms": { "type": "integer", "minimum": 0, "maximum": 60000, "default": 0, "description": "生产保护限速：每批写入后主动休眠毫秒数" }
         },
         "additionalProperties": false
     });
@@ -298,21 +306,26 @@ pub fn list_tool_definitions(policy: &ServerPolicy) -> Vec<ToolDefinition> {
 
         tools.push(ToolDefinition {
             name: "sync_tables".into(),
-            description: "按单列整型主键分批把数据从源库同步到目标库（自动先做预检，存在阻塞错误时拒绝启动）。小表会在 wait_seconds 内同步等待并返回完整结果；大表可设 background=true 或超时自动转后台，返回 task_id 供 get_sync_task 查询。".into(),
+            description: "按单列整型主键分批把数据从源库同步到目标库（自动先做预检，存在阻塞错误或目标开启只读保护时拒绝启动）。小表在 wait_seconds 内同步等待；大表可设 background=true 或 detach=true（脱离当前 Agent 会话持续运行，关窗不中断）。".into(),
             input_schema: json!({
                 "type": "object",
                 "required": ["source", "target", "source_schema", "tables"],
                 "properties": {
-                    "source": src_schema,
-                    "target": dst_schema,
+                    "source": src_schema.clone(),
+                    "target": dst_schema.clone(),
                     "source_schema": { "type": "string", "description": "源数据库名" },
                     "target_schema": { "type": "string", "description": "目标数据库名（可选，默认与 source_schema 同名）" },
-                    "tables": tables_input_schema,
+                    "tables": tables_input_schema.clone(),
                     "options": options_schema,
                     "background": {
                         "type": "boolean",
                         "default": false,
                         "description": "设为 true 时预检通过后立即在后台启动并返回 task_id，适合大表同步"
+                    },
+                    "detach": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "设为 true 时在独立脱离进程组的子进程运行（隐含 background=true），关闭 Agent 对话也不会中断大表同步，可在 RowBridge.app 或新会话持续查看与控制"
                     },
                     "wait_seconds": {
                         "type": "integer",
@@ -333,6 +346,58 @@ pub fn list_tool_definitions(policy: &ServerPolicy) -> Vec<ToolDefinition> {
             },
         });
     }
+
+    tools.push(ToolDefinition {
+        name: "verify_sync".into(),
+        description: "同步后只读一致性验收：比对源表与目标表的行数、MIN/MAX 主键范围，以及头尾确定性抽样行的逐列数据一致性（绝不使用 ORDER BY RAND 全表扫）。".into(),
+        input_schema: json!({
+            "type": "object",
+            "required": ["source", "target", "source_schema", "tables"],
+            "properties": {
+                "source": src_schema,
+                "target": dst_schema,
+                "source_schema": { "type": "string", "description": "源数据库名" },
+                "target_schema": { "type": "string", "description": "目标数据库名（可选，默认与 source_schema 同名）" },
+                "tables": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "要验收的表清单（表名字符串或带区间/过滤的对象）",
+                    "items": {
+                        "oneOf": [
+                            { "type": "string" },
+                            {
+                                "type": "object",
+                                "required": ["table"],
+                                "properties": {
+                                    "table": { "type": "string" },
+                                    "dst_table": { "type": "string" },
+                                    "start_id": { "type": "string" },
+                                    "end_id": { "type": "string" },
+                                    "filter": { "type": "string" }
+                                },
+                                "additionalProperties": false
+                            }
+                        ]
+                    }
+                },
+                "sample_size": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 200,
+                    "default": 20,
+                    "description": "每张表确定性抽样逐列比对的行数（0 表示仅核对行数与 MIN/MAX 主键）"
+                }
+            },
+            "additionalProperties": false
+        }),
+        annotations: ToolAnnotations {
+            title: "同步后只读一致性验收".into(),
+            read_only_hint: true,
+            destructive_hint: false,
+            idempotent_hint: true,
+            open_world_hint: true,
+        },
+    });
 
     tools.push(ToolDefinition {
         name: "list_sync_tasks".into(),
@@ -413,6 +478,7 @@ pub fn is_known_tool(name: &str) -> bool {
             | "preflight_sync"
             | "sync_schema"
             | "sync_tables"
+            | "verify_sync"
             | "list_sync_tasks"
             | "get_sync_task"
             | "control_sync_task"
@@ -447,6 +513,7 @@ pub async fn execute_tool(
             }
             handle_sync_tables(arguments, policy, tasks, progress, request_cancel).await
         }
+        "verify_sync" => handle_verify_sync(arguments, policy).await,
         "list_sync_tasks" => handle_list_sync_tasks(arguments, tasks),
         "get_sync_task" => handle_get_sync_task(arguments, tasks),
         "control_sync_task" => {
@@ -524,9 +591,13 @@ pub struct TableSpecInput {
     #[serde(default)]
     pub map_collation: Option<bool>,
     #[serde(default)]
+    pub compat_57_ddl: Option<bool>,
+    #[serde(default)]
     pub continue_on_error: Option<bool>,
     #[serde(default)]
     pub table_parallelism: Option<usize>,
+    #[serde(default)]
+    pub latest_rows: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -550,6 +621,8 @@ pub struct OptionsInput {
     #[serde(default)]
     pub end_id: Option<String>,
     #[serde(default)]
+    pub latest_rows: Option<u64>,
+    #[serde(default)]
     pub create_table: Option<bool>,
     #[serde(default)]
     pub create_database: Option<bool>,
@@ -559,6 +632,8 @@ pub struct OptionsInput {
     pub strip_auto_increment: Option<bool>,
     #[serde(default)]
     pub map_collation: Option<bool>,
+    #[serde(default)]
+    pub compat_57_ddl: Option<bool>,
     #[serde(default)]
     pub add_missing_columns: Option<bool>,
     #[serde(default)]
@@ -571,6 +646,10 @@ pub struct OptionsInput {
     pub continue_on_error: Option<bool>,
     #[serde(default)]
     pub max_retries: Option<u32>,
+    #[serde(default)]
+    pub max_rows_per_sec: Option<u64>,
+    #[serde(default)]
+    pub batch_delay_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -592,7 +671,42 @@ struct SyncTablesArgs {
     #[serde(default)]
     background: bool,
     #[serde(default)]
+    detach: bool,
+    #[serde(default)]
     wait_seconds: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum VerifyTableInput {
+    Name(String),
+    Spec {
+        table: String,
+        #[serde(default)]
+        dst_table: Option<String>,
+        #[serde(default)]
+        start_id: Option<String>,
+        #[serde(default)]
+        end_id: Option<String>,
+        #[serde(default)]
+        filter: Option<String>,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+struct VerifySyncArgs {
+    source: ConnRef,
+    target: ConnRef,
+    source_schema: String,
+    #[serde(default)]
+    target_schema: Option<String>,
+    tables: Vec<VerifyTableInput>,
+    #[serde(default = "default_sample_size")]
+    sample_size: usize,
+}
+
+fn default_sample_size() -> usize {
+    20
 }
 
 #[derive(Debug, Deserialize)]
@@ -713,6 +827,9 @@ pub fn build_task_options(input: &OptionsInput) -> Result<TaskOptions, String> {
     if let Some(v) = input.map_collation {
         opts.map_collation = v;
     }
+    if let Some(v) = input.compat_57_ddl {
+        opts.compat_57_ddl = v;
+    }
     if let Some(v) = input.add_missing_columns {
         opts.add_missing_columns = v;
     }
@@ -733,6 +850,24 @@ pub fn build_task_options(input: &OptionsInput) -> Result<TaskOptions, String> {
             return Err(format!("options.max_retries 不能超过 20（当前: {v}）"));
         }
         opts.max_retries = v;
+    }
+    if let Some(n) = input.latest_rows {
+        if n == 0 {
+            return Err("options.latest_rows 必须大于 0".to_string());
+        }
+        opts.latest_rows = Some(n);
+    }
+    if let Some(rps) = input.max_rows_per_sec {
+        if rps == 0 {
+            return Err("options.max_rows_per_sec 必须大于 0".to_string());
+        }
+        opts.max_rows_per_sec = Some(rps);
+    }
+    if let Some(delay) = input.batch_delay_ms {
+        if delay > 60_000 {
+            return Err(format!("options.batch_delay_ms 不能超过 60000（当前: {delay}）"));
+        }
+        opts.batch_delay_ms = delay;
     }
 
     Ok(opts)
@@ -820,9 +955,11 @@ pub fn build_table_tasks(
                     strip_foreign_keys: spec.strip_foreign_keys,
                     strip_auto_increment: spec.strip_auto_increment,
                     map_collation: spec.map_collation,
+                    compat_57_ddl: spec.compat_57_ddl,
                     continue_on_error: spec.continue_on_error,
                     filter: normalize_opt_string(spec.filter.clone()),
                     table_parallelism: spec.table_parallelism,
+                    latest_rows: spec.latest_rows.filter(|&n| n > 0),
                 }
             }
         };
@@ -1109,19 +1246,35 @@ async fn handle_describe_table(arguments: Value, policy: &ServerPolicy) -> Value
 }
 
 struct PreparedSync {
+    source_id: Option<String>,
+    target_id: Option<String>,
+    source_name: String,
+    target_name: String,
     source_label: String,
     target_label: String,
     source_endpoint: String,
     target_endpoint: String,
+    target_readonly: bool,
     source_schema: String,
     target_schema: String,
     cfg: TaskConfig,
     report: preflight::PreflightReport,
 }
 
-async fn prepare_sync(args: &SyncCommonArgs, policy: &ServerPolicy) -> Result<PreparedSync, String> {
+async fn prepare_sync(
+    args: &SyncCommonArgs,
+    policy: &ServerPolicy,
+    require_writable_target: bool,
+) -> Result<PreparedSync, String> {
     let src = resolve_conn(&args.source, policy.saved_connections_only)?;
     let dst = resolve_conn(&args.target, policy.saved_connections_only)?;
+
+    if require_writable_target && dst.readonly {
+        return Err(format!(
+            "目标数据源 '{}' 已启用只读保护 (readonly=true)，硬拦截禁止任何写入操作！",
+            dst.label
+        ));
+    }
 
     let source_schema = args.source_schema.trim().to_string();
     let target_schema = args
@@ -1153,10 +1306,15 @@ async fn prepare_sync(args: &SyncCommonArgs, policy: &ServerPolicy) -> Result<Pr
     };
 
     Ok(PreparedSync {
+        source_id: src.saved_id,
+        target_id: dst.saved_id,
+        source_name: src.display_name,
+        target_name: dst.display_name,
         source_label: src.label,
         target_label: dst.label,
         source_endpoint: src.endpoint,
         target_endpoint: dst.endpoint,
+        target_readonly: dst.readonly,
         source_schema,
         target_schema,
         cfg,
@@ -1169,16 +1327,17 @@ async fn handle_preflight_sync(arguments: Value, policy: &ServerPolicy) -> Value
         Ok(a) => a,
         Err(e) => return tool_err(format!("参数错误: {e}"), None),
     };
-    let prepared = match prepare_sync(&args, policy).await {
+    let prepared = match prepare_sync(&args, policy, false).await {
         Ok(p) => p,
         Err(e) => return tool_err(e, None),
     };
-    let any_blocking = prepared.report.any_blocking_error();
+    let any_blocking = prepared.report.any_blocking_error() || prepared.target_readonly;
     let has_schema_changes = prepared.report.has_schema_changes();
 
     tool_ok(json!({
         "source": prepared.source_label,
         "target": prepared.target_label,
+        "target_readonly": prepared.target_readonly,
         "source_schema": prepared.source_schema,
         "target_schema": prepared.target_schema,
         "can_sync": !any_blocking,
@@ -1193,7 +1352,7 @@ async fn handle_sync_schema(arguments: Value, policy: &ServerPolicy) -> Value {
         Ok(a) => a,
         Err(e) => return tool_err(format!("参数错误: {e}"), None),
     };
-    let prepared = match prepare_sync(&args, policy).await {
+    let prepared = match prepare_sync(&args, policy, true).await {
         Ok(p) => p,
         Err(e) => return tool_err(e, None),
     };
@@ -1268,7 +1427,7 @@ async fn handle_sync_tables(
         return tool_err(e, None);
     }
 
-    let prepared = match prepare_sync(&args.common, policy).await {
+    let prepared = match prepare_sync(&args.common, policy, true).await {
         Ok(p) => p,
         Err(e) => return tool_err(e, None),
     };
@@ -1280,7 +1439,7 @@ async fn handle_sync_tables(
         );
     }
 
-    let wait_seconds = if args.background {
+    let wait_seconds = if args.background || args.detach {
         0
     } else {
         args.wait_seconds
@@ -1288,21 +1447,44 @@ async fn handle_sync_tables(
             .min(300)
     };
 
-    // 仅在同步等待窗口内才把 progressReporter 传给后台引擎；
-    // 当本次 tools/call 返回（完成或超时转后台）后，server 层的 ProgressGuard 会自动停发进度通知。
     let task_progress = if wait_seconds > 0 { progress } else { None };
+    let spawn_params = SpawnSyncParams {
+        cfg: prepared.cfg,
+        report: prepared.report,
+        source_id: prepared.source_id,
+        target_id: prepared.target_id,
+        source_name: prepared.source_name,
+        target_name: prepared.target_name,
+        source_label: prepared.source_label,
+        target_label: prepared.target_label,
+        source_endpoint: prepared.source_endpoint,
+        target_endpoint: prepared.target_endpoint,
+        source_schema: prepared.source_schema,
+        target_schema: prepared.target_schema,
+        progress: task_progress,
+    };
 
-    let managed = tasks.spawn_sync(
-        prepared.cfg,
-        prepared.report,
-        prepared.source_label,
-        prepared.target_label,
-        prepared.source_endpoint,
-        prepared.target_endpoint,
-        prepared.source_schema,
-        prepared.target_schema,
-        task_progress,
-    );
+    if args.detach {
+        match tasks.spawn_detached_sync(spawn_params) {
+            Ok((task_id, pid)) => {
+                let snap = tasks.get_task(&task_id, true, 20).ok();
+                return tool_ok(json!({
+                    "task_id": task_id,
+                    "status": "running",
+                    "background": true,
+                    "detached": true,
+                    "pid": pid,
+                    "message": format!(
+                        "同步任务已在独立后台进程 (PID {pid}) 启动，关闭当前 Agent 会话也不会中断；可通过 get_sync_task / control_sync_task 或 RowBridge.app「进行中」持续跟踪与控制。"
+                    ),
+                    "task": snap
+                }));
+            }
+            Err(e) => return tool_err(e, None),
+        }
+    }
+
+    let managed = tasks.spawn_sync(spawn_params);
 
     if wait_seconds == 0 {
         let snap = managed.snapshot(true, 20);
@@ -1310,6 +1492,7 @@ async fn handle_sync_tables(
             "task_id": snap.task_id,
             "status": snap.status,
             "background": true,
+            "detached": false,
             "message": "同步任务已在后台启动，请调用 get_sync_task 查询实时进度，或调用 control_sync_task 暂停/继续/取消。",
             "task": snap
         }));
@@ -1329,6 +1512,7 @@ async fn handle_sync_tables(
                     "task_id": snap.task_id,
                     "status": snap.status,
                     "background": false,
+                    "detached": false,
                     "task": snap
                 }))
             }
@@ -1339,6 +1523,7 @@ async fn handle_sync_tables(
                 "task_id": snap.task_id,
                 "status": snap.status,
                 "background": true,
+                "detached": false,
                 "message": format!(
                     "同步耗时已超过 {} 秒，任务继续在后台运行。请调用 get_sync_task(task_id=\"{}\") 查询最新进度，或调用 control_sync_task 控制暂停/取消。",
                     wait_seconds, snap.task_id
@@ -1354,6 +1539,108 @@ async fn handle_sync_tables(
                 Some(json!({ "task_id": managed.id })),
             )
         }
+    }
+}
+
+async fn handle_verify_sync(arguments: Value, policy: &ServerPolicy) -> Value {
+    let args: VerifySyncArgs = match serde_json::from_value(arguments) {
+        Ok(a) => a,
+        Err(e) => return tool_err(format!("参数错误: {e}"), None),
+    };
+    let src = match resolve_conn(&args.source, policy.saved_connections_only) {
+        Ok(c) => c,
+        Err(e) => return tool_err(e, None),
+    };
+    let dst = match resolve_conn(&args.target, policy.saved_connections_only) {
+        Ok(c) => c,
+        Err(e) => return tool_err(e, None),
+    };
+
+    let source_schema = args.source_schema.trim().to_string();
+    let target_schema = args
+        .target_schema
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&source_schema)
+        .to_string();
+    if source_schema.is_empty() || args.tables.is_empty() {
+        return tool_err("source_schema 和 tables 均不能为空", None);
+    }
+
+    let mut specs = Vec::with_capacity(args.tables.len());
+    for item in args.tables {
+        match item {
+            VerifyTableInput::Name(name) => {
+                let t = name.trim();
+                if t.is_empty() {
+                    return tool_err("表名不能为空", None);
+                }
+                specs.push(VerifyTableSpec {
+                    src_schema: source_schema.clone(),
+                    table: t.to_string(),
+                    dst_schema: target_schema.clone(),
+                    dst_table: t.to_string(),
+                    start_id: None,
+                    end_id: None,
+                    filter: None,
+                });
+            }
+            VerifyTableInput::Spec {
+                table,
+                dst_table,
+                start_id,
+                end_id,
+                filter,
+            } => {
+                let t = table.trim();
+                if t.is_empty() {
+                    return tool_err("表名不能为空", None);
+                }
+                let dt = dst_table
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(t)
+                    .to_string();
+                specs.push(VerifyTableSpec {
+                    src_schema: source_schema.clone(),
+                    table: t.to_string(),
+                    dst_schema: target_schema.clone(),
+                    dst_table: dt,
+                    start_id: normalize_opt_string(start_id),
+                    end_id: normalize_opt_string(end_id),
+                    filter: normalize_opt_string(filter),
+                });
+            }
+        }
+    }
+
+    let mut sc = match connect_mysql(&src.config, "源库").await {
+        Ok(c) => c,
+        Err(e) => return tool_err(e, None),
+    };
+    let mut dc = match connect_mysql(&dst.config, "目标库").await {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = sc.disconnect().await;
+            return tool_err(e, None);
+        }
+    };
+    let res = verify::verify_tables(&mut sc, &mut dc, &specs, args.sample_size).await;
+    let _ = sc.disconnect().await;
+    let _ = dc.disconnect().await;
+
+    match res {
+        Ok(report) => tool_ok(json!({
+            "source": src.label,
+            "target": dst.label,
+            "source_schema": source_schema,
+            "target_schema": target_schema,
+            "all_matched": report.all_matched,
+            "report": report
+        })),
+        Err(e) => tool_err(format!("数据一致性校验失败: {e}"), None),
     }
 }
 

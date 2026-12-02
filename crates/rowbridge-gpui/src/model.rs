@@ -97,6 +97,8 @@ pub struct ConnPanel {
     pub user: Entity<InputState>,
     pub password: Entity<InputState>,
     pub use_tls: bool,
+    /// 是否标记为只读保护（禁止作为同步目标写入）
+    pub readonly: bool,
     /// 关联的已保存数据源 id
     pub saved_id: Option<String>,
     /// 已保存数据源的显示名
@@ -133,6 +135,7 @@ impl ConnPanel {
             user,
             password,
             use_tls: false,
+            readonly: false,
             saved_id: None,
             label: None,
             note: None,
@@ -178,6 +181,7 @@ impl ConnPanel {
         self.saved_id = Some(c.id.clone());
         self.label = Some(c.name.clone().into());
         self.use_tls = c.use_tls;
+        self.readonly = c.readonly;
         set_input(&self.host, c.host.clone(), window, cx);
         set_input(&self.port, c.port.to_string(), window, cx);
         set_input(&self.user, c.username.clone(), window, cx);
@@ -427,6 +431,7 @@ pub enum TaskStatus {
     Completed,
     Cancelled,
     Failed,
+    Interrupted,
 }
 
 impl TaskStatus {
@@ -442,6 +447,7 @@ impl TaskStatus {
             TaskStatus::Completed => "done",
             TaskStatus::Cancelled => "cancelled",
             TaskStatus::Failed => "failed",
+            TaskStatus::Interrupted => "interrupted",
         }
     }
 
@@ -451,6 +457,7 @@ impl TaskStatus {
             "paused" => TaskStatus::Paused,
             "cancelled" => TaskStatus::Cancelled,
             "failed" => TaskStatus::Failed,
+            "interrupted" => TaskStatus::Interrupted,
             _ => TaskStatus::Completed,
         }
     }
@@ -463,6 +470,7 @@ impl TaskStatus {
             TaskStatus::Completed => "已完成",
             TaskStatus::Cancelled => "已取消",
             TaskStatus::Failed => "失败",
+            TaskStatus::Interrupted => "已中断",
         }
     }
 }
@@ -539,6 +547,10 @@ pub struct SyncTask {
     pub progress: HashMap<String, TableProgress>,
     pub logs: Vec<TaskLogEntry>,
     pub error: Option<String>,
+    /// 脱敏断点续跑配置（来自 SQLite `resume_config_json`）
+    pub resume_config: Option<rowbridge_core::store::ResumeTaskConfig>,
+    /// 外部任务上次同步的 `progress_json` 原文，用于增量刷新变更检测
+    pub raw_progress_json: Option<String>,
 }
 
 fn format_local_hms(ts: i64) -> String {
@@ -548,15 +560,33 @@ fn format_local_hms(ts: i64) -> String {
         .unwrap_or_default()
 }
 
+fn static_table_status(raw: &str) -> &'static str {
+    match raw {
+        "running" => "running",
+        "done" => "done",
+        "failed" => "failed",
+        "cancelled" => "cancelled",
+        "interrupted" => "interrupted",
+        _ => "pending",
+    }
+}
+
 impl SyncTask {
     /// 从 SQLite 历史/外部任务摘要构建展示卡片。
     pub fn from_summary(r: rowbridge_core::store::TaskSummary) -> SyncTask {
         let created_at = format_local_hms(r.started_at);
         let trigger_source = TaskTriggerSource::from_store_key(&r.trigger_source, &r.id);
         let status = TaskStatus::from_store_key(&r.status);
-        // 历史格式是「实例/库」两个字段，展示名与地址只能取到实例部分。
-        let src_name = r.src.clone();
-        let dst_name = r.dst.clone();
+        let src_name = if !r.src_name.trim().is_empty() {
+            r.src_name.clone()
+        } else {
+            r.src.clone()
+        };
+        let dst_name = if !r.dst_name.trim().is_empty() {
+            r.dst_name.clone()
+        } else {
+            r.dst.clone()
+        };
         let (src_ep, src_schema) = split_endpoint(&r.src);
         let (dst_ep, dst_schema) = split_endpoint(&r.dst);
         let logs = rowbridge_core::store::task_logs(&r.id, 500)
@@ -569,7 +599,9 @@ impl SyncTask {
                 message: l.message.into(),
             })
             .collect();
-        let (tables, progress) = build_external_progress(r.total_rows, status);
+        let (tables, progress) = build_external_progress_from_summary(&r, status);
+        let resume_config = r.parsed_resume_config();
+        let raw_progress_json = r.progress_json.clone();
         SyncTask {
             name: format!("{src_schema} → {dst_schema}"),
             created_at,
@@ -589,27 +621,49 @@ impl SyncTask {
             progress,
             logs,
             error: r.error,
+            resume_config,
+            raw_progress_json,
             id: r.id,
         }
     }
 
-    /// 用 SQLite 中最新摘要更新外部任务（例如 MCP 正在后台同步中的实时进度与日志）。
+    /// 用 SQLite 中最新摘要更新外部任务（例如 MCP / CLI 正在后台同步中的实时逐表进度与日志）。
     /// 返回是否发生了变化。
     pub fn update_from_summary(&mut self, r: &rowbridge_core::store::TaskSummary) -> bool {
         let next_status = TaskStatus::from_store_key(&r.status);
         let next_source = TaskTriggerSource::from_store_key(&r.trigger_source, &r.id);
+        let next_src_name = if !r.src_name.trim().is_empty() {
+            r.src_name.clone()
+        } else {
+            r.src.clone()
+        };
+        let next_dst_name = if !r.dst_name.trim().is_empty() {
+            r.dst_name.clone()
+        } else {
+            r.dst.clone()
+        };
         let prev_done = self.total_done();
+        let progress_changed = self.raw_progress_json != r.progress_json;
         let mut changed = self.status != next_status
             || self.trigger_source != next_source
             || prev_done != r.total_rows
-            || self.error != r.error;
+            || self.error != r.error
+            || progress_changed
+            || self.src_name != next_src_name
+            || self.dst_name != next_dst_name;
 
         self.status = next_status;
         self.trigger_source = next_source;
+        self.src_name = next_src_name;
+        self.dst_name = next_dst_name;
         self.error = r.error.clone();
+        if self.resume_config.is_none() {
+            self.resume_config = r.parsed_resume_config();
+        }
 
         if changed {
-            let (tables, progress) = build_external_progress(r.total_rows, next_status);
+            self.raw_progress_json = r.progress_json.clone();
+            let (tables, progress) = build_external_progress_from_summary(r, next_status);
             self.tables = tables;
             self.progress = progress;
         }
@@ -633,6 +687,106 @@ impl SyncTask {
         }
         changed
     }
+
+    /// 将当前内存中的逐表/分片进度导出为可落库的快照结构。
+    pub fn to_store_progress(&self) -> Vec<rowbridge_core::store::StoreTableProgress> {
+        self.tables
+            .iter()
+            .map(|tbl| {
+                let p = self
+                    .progress
+                    .get(tbl)
+                    .cloned()
+                    .unwrap_or_else(|| TableProgress::pending(0));
+                let shard_total = p.shards.len();
+                rowbridge_core::store::StoreTableProgress {
+                    table: tbl.clone(),
+                    target_table: tbl.clone(),
+                    planned: p.planned,
+                    rows: p.rows,
+                    cursor: p.cursor,
+                    rps: p.rps,
+                    status: p.status.to_string(),
+                    error: p.error,
+                    shards: p
+                        .shards
+                        .into_iter()
+                        .map(|sp| rowbridge_core::store::StoreShardProgress {
+                            index: sp.index,
+                            total: shard_total,
+                            range: sp.range,
+                            rows: sp.rows,
+                            cursor: sp.cursor,
+                            rps: sp.rps,
+                            percent: sp.percent,
+                            status: sp.status.to_string(),
+                            error: sp.error,
+                        })
+                        .collect(),
+                }
+            })
+            .collect()
+    }
+}
+
+fn build_external_progress_from_summary(
+    r: &rowbridge_core::store::TaskSummary,
+    status: TaskStatus,
+) -> (Vec<String>, HashMap<String, TableProgress>) {
+    let parsed = r.parsed_progress();
+    if !parsed.is_empty() {
+        let mut tables = Vec::with_capacity(parsed.len());
+        let mut progress = HashMap::with_capacity(parsed.len());
+        for st in parsed {
+            let key = if st.table.is_empty() {
+                st.target_table.clone()
+            } else {
+                st.table.clone()
+            };
+            let mut tbl_status = static_table_status(&st.status);
+            if status == TaskStatus::Interrupted && matches!(tbl_status, "running" | "pending") {
+                tbl_status = "interrupted";
+            } else if status == TaskStatus::Cancelled
+                && matches!(tbl_status, "running" | "pending")
+            {
+                tbl_status = "cancelled";
+            }
+            let shards = st
+                .shards
+                .into_iter()
+                .map(|sp| ShardProgress {
+                    index: sp.index,
+                    range: sp.range,
+                    status: static_table_status(&sp.status),
+                    rows: sp.rows,
+                    rps: if status.is_active() { sp.rps } else { 0.0 },
+                    cursor: sp.cursor,
+                    percent: sp.percent,
+                    error: sp.error,
+                })
+                .collect();
+            let tp = TableProgress {
+                status: tbl_status,
+                rows: st.rows,
+                planned: st.planned,
+                rps: if status == TaskStatus::Running {
+                    st.rps
+                } else {
+                    0.0
+                },
+                cursor: st.cursor,
+                error: st.error,
+                shards,
+            };
+            if !progress.contains_key(&key) {
+                tables.push(key.clone());
+            }
+            progress.insert(key, tp);
+        }
+        return (tables, progress);
+    }
+
+    build_external_progress(r.total_rows, status)
 }
 
 fn build_external_progress(
@@ -647,7 +801,9 @@ fn build_external_progress(
         p.status = match status {
             TaskStatus::Running | TaskStatus::Paused => "running",
             TaskStatus::Failed => "failed",
-            TaskStatus::Completed | TaskStatus::Cancelled => "done",
+            TaskStatus::Interrupted => "interrupted",
+            TaskStatus::Cancelled => "cancelled",
+            TaskStatus::Completed => "done",
         };
         progress.insert("（全部表）".to_string(), p);
         tables.push("（全部表）".to_string());

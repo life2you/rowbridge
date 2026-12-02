@@ -43,10 +43,16 @@ fn default_port() -> u16 {
 #[derive(Debug, Clone)]
 pub struct ResolvedConn {
     pub config: ConnConfig,
+    /// 若来自已保存连接，保留其连接 ID（用于安全落库续跑配置，绝不存密码）
+    pub saved_id: Option<String>,
+    /// 数据源展示名（如 `生产只读` 或 `root@127.0.0.1:3306`）
+    pub display_name: String,
     /// 面向 Agent/日志的脱敏标签（不含密码）
     pub label: String,
     /// 写入 SQLite 历史表用的端点 `host:port`
     pub endpoint: String,
+    /// 是否开启只读保护（禁止作为同步目标写入）
+    pub readonly: bool,
 }
 
 /// 从工具参数里解析连接，支持注入已保存连接列表（便于单元测试）。
@@ -96,8 +102,11 @@ pub fn resolve_conn_with_saved(
             let label = format!("{}@{}", cfg.username, endpoint);
             Ok(ResolvedConn {
                 config: cfg,
+                saved_id: None,
+                display_name: label.clone(),
                 label,
                 endpoint,
+                readonly: false,
             })
         }
     }
@@ -122,8 +131,11 @@ fn resolve_saved(name_or_id: &str, saved: &[SavedConnection]) -> Result<Resolved
             let label = format!("{} ({})", c.name, endpoint);
             Ok(ResolvedConn {
                 config: c.to_conn_config(None),
+                saved_id: Some(c.id.clone()),
+                display_name: c.name.clone(),
                 label,
                 endpoint,
+                readonly: c.readonly,
             })
         }
         None => {
@@ -204,6 +216,7 @@ mod tests {
             password: "super-secret-password".into(),
             use_tls: false,
             last_schema: Some("app".into()),
+            readonly: true,
         }]
     }
 
@@ -214,6 +227,8 @@ mod tests {
             .expect("should match name");
         assert_eq!(r1.config.port, 3307);
         assert_eq!(r1.endpoint, "127.0.0.1:3307");
+        assert_eq!(r1.saved_id.as_deref(), Some("conn_1"));
+        assert!(r1.readonly);
         assert!(!r1.label.contains("super-secret"));
 
         let r2 = resolve_conn_with_saved(&ConnRef::SavedName("conn_1".into()), &saved, true)
