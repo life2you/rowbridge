@@ -17,6 +17,7 @@ pub mod ddl;
 pub mod engine;
 pub mod error;
 pub mod introspect;
+pub mod pk_range;
 pub mod preflight;
 pub mod schema_diff;
 pub mod store;

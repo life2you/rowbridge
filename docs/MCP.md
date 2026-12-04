@@ -53,7 +53,7 @@ brew install --cask life2you/tap/rowbridge
 | `--default-wait-seconds <N>` | `ROWBRIDGE_MCP_DEFAULT_WAIT_SECONDS` | `30` | `sync_tables` 非后台模式默认等待秒数（`0..=300`），超时自动转后台 |
 | `--data-dir <PATH>` | `ROWBRIDGE_DATA_DIR` | `~/.RowBridge` | 自定义配置与任务历史库目录（适配 Linux 服务器与 Docker 挂卷 `/data`） |
 
-## 工具列表（13 个）
+## 工具列表（14 个）
 
 | 工具 | 只读 | 说明 |
 |---|---|---|
@@ -62,6 +62,7 @@ brew install --cask life2you/tap/rowbridge
 | `list_schemas` | 是 | 列出非系统库与默认字符集/排序规则 |
 | `list_tables` | 是 | 列出表清单、估算行数、主键与可同步性（支持 `search`、`only_syncable`、`limit`） |
 | `describe_table` | 是 | 查看表完整列定义、主键、索引、触发器与可同步性诊断 |
+| `locate_pk_range` | 是 | 低成本走索引定位最小/最大主键 ID：先跑 `EXPLAIN` 硬拦截全表扫描（`type=ALL`）、全索引扫描（`type=index`）及超大扫描，优先走 InnoDB 覆盖索引返回 `[min_id, max_id]` 与可直接复用的 `sync_tables` 参数模板 |
 | `diff_schema` | 是 | 深度对比源/目标表结构差异（缺表/多表、列类型与长度收窄、可空性、默认值、Extra、Collation、索引及触发器），自动输出适配目标版本的建议建表/补列 DDL；支持单表或整库对比 |
 | `preflight_sync` | 是 | 对一批表做只读预检：校验兼容性、目标只读防护、预计行数、建表/补列 DDL 与 `latest_rows` 起点推导 |
 | `sync_schema` | 否 | 纯 DDL 同步：自动建库、建表、已有表补齐缺失列（不搬运数据），自动应用 8.0→5.7 兼容改写 |
@@ -72,6 +73,18 @@ brew install --cask life2you/tap/rowbridge
 | `control_sync_task` | 否 | 控制活跃任务：`pause` / `resume` / `cancel`（支持本进程任务及跨进程脱离/CLI 任务） |
 
 ## 工具入参示例
+
+### 0. 低成本走索引定位大表最小/最大主键（大表按条件同步前必跑）
+
+```json
+{
+  "connection": "生产只读",
+  "schema": "erp",
+  "table": "orders",
+  "filter": "created_at >= '2026-11-01 00:00:00' AND created_at < '2026-11-08 00:00:00'",
+  "max_explain_rows": 500000
+}
+```
 
 ### 1. 预检（同时支持简单表名与逐表独立配置）
 

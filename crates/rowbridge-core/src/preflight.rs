@@ -580,6 +580,14 @@ async fn check_table(
 
     let table_parallelism = task.effective_table_parallelism(options);
     check_parallel_resume(table_parallelism, cursor_start, &mut checks);
+    check_filter_without_pk_range(
+        src_rows_estimate,
+        cursor_start,
+        start_id.as_deref(),
+        end_id.as_deref(),
+        filter.as_deref(),
+        &mut checks,
+    );
 
     // ---- 预计行数 ----
     //
@@ -942,8 +950,38 @@ const COUNT_TIMEOUT_MS: u64 = 5_000;
 /// 预检是串行跑的，几百张大表逐张 COUNT 会把用户干等出一个假死界面。
 const COUNT_ESTIMATE_ONLY_ABOVE: u64 = 2_000_000;
 
+/// 大表裸传 filter 而不限定主键区间时的提醒阈值。
+const FILTER_WITHOUT_PK_RANGE_WARN_ABOVE: u64 = 50_000;
+
+/// 大表上仅指定 `filter` 而未指定 `start_id`/`end_id`（且非断点续跑）时，
+/// 同步引擎必须从最小主键扫过整个主键空间并过滤，极易打高生产只读库 IO。
+fn check_filter_without_pk_range(
+    src_rows_estimate: u64,
+    cursor_start: crate::config::CursorStart,
+    start_id: Option<&str>,
+    end_id: Option<&str>,
+    filter: Option<&str>,
+    checks: &mut Vec<Check>,
+) {
+    let has_filter = filter.map(|s| !s.trim().is_empty()).unwrap_or(false);
+    let has_pk_bound = start_id.map(|s| !s.trim().is_empty()).unwrap_or(false)
+        || end_id.map(|s| !s.trim().is_empty()).unwrap_or(false);
+    if has_filter
+        && !has_pk_bound
+        && cursor_start == crate::config::CursorStart::Full
+        && src_rows_estimate > FILTER_WITHOUT_PK_RANGE_WARN_ABOVE
+    {
+        checks.push(Check::warn(
+            "filter_without_pk_range",
+            format!(
+                "源表估算约 {src_rows_estimate} 行，仅设置了 filter 但未限定 start_id/end_id，同步将从最小主键全区间扫描过滤；建议先调用 locate_pk_range（或 rowbridge-cli locate-pk）走索引低成本定位最小/最大主键后再同步"
+            ),
+        ));
+    }
+}
+
 /// 给当前会话设置语句超时；返回 false 表示服务器不支持该变量（如 MySQL 5.6）。
-async fn apply_stmt_timeout(conn: &mut mysql_async::Conn, is_mariadb: bool, ms: u64) -> bool {
+pub(crate) async fn apply_stmt_timeout(conn: &mut mysql_async::Conn, is_mariadb: bool, ms: u64) -> bool {
     use mysql_async::prelude::*;
     let sql = if is_mariadb {
         // MariaDB: max_statement_time 单位是秒，0 表示不限
@@ -1411,6 +1449,41 @@ mod tests {
         let mut ok_checks = Vec::new();
         check_parallel_resume(4, crate::config::CursorStart::Custom, &mut ok_checks);
         check_parallel_resume(1, crate::config::CursorStart::Resume, &mut ok_checks);
+        assert!(ok_checks.is_empty());
+    }
+
+    #[test]
+    fn warns_when_large_table_filter_has_no_pk_range() {
+        let mut checks = Vec::new();
+        check_filter_without_pk_range(
+            200_000,
+            crate::config::CursorStart::Full,
+            None,
+            None,
+            Some("created_at >= '2026-11-01'"),
+            &mut checks,
+        );
+        assert!(checks.iter().any(|c| c.code == "filter_without_pk_range"));
+
+        let mut ok_checks = Vec::new();
+        // 已限定 start_id -> 不告警
+        check_filter_without_pk_range(
+            200_000,
+            crate::config::CursorStart::Custom,
+            Some("1000"),
+            Some("2000"),
+            Some("created_at >= '2026-11-01'"),
+            &mut ok_checks,
+        );
+        // 小表 -> 不告警
+        check_filter_without_pk_range(
+            5_000,
+            crate::config::CursorStart::Full,
+            None,
+            None,
+            Some("status = 1"),
+            &mut ok_checks,
+        );
         assert!(ok_checks.is_empty());
     }
 }

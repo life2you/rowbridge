@@ -381,7 +381,7 @@ mod tests {
 
         assert_eq!(responses[2]["id"], 3);
         let tools = responses[2]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 14);
     }
 
     #[tokio::test]

@@ -128,9 +128,14 @@ fn stdio_initialize_tools_and_redacted_connections() {
 
     assert_eq!(responses.len(), 3);
     assert_eq!(responses[0]["result"]["protocolVersion"], "2025-06-18");
+    assert!(responses[0]["result"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("locate_pk_range"));
 
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 14);
+    assert!(tools.iter().any(|t| t["name"] == "locate_pk_range"));
     for t in tools {
         assert!(t["name"].is_string());
         assert!(t["description"].is_string());
@@ -238,14 +243,63 @@ fn stdio_policy_guards_block_restricted_operations() {
         ],
     );
     let ro_tools = ro_responses[0]["result"]["tools"].as_array().unwrap();
-    assert_eq!(ro_tools.len(), 10);
+    assert_eq!(ro_tools.len(), 11);
     assert!(ro_tools.iter().any(|t| t["name"] == "diff_schema"));
+    assert!(ro_tools.iter().any(|t| t["name"] == "locate_pk_range"));
     assert!(ro_tools.iter().all(|t| t["name"] != "sync_tables"));
     assert_eq!(ro_responses[1]["result"]["isError"], true);
     assert!(ro_responses[1]["result"]["structuredContent"]["error"]
         .as_str()
         .unwrap()
         .contains("--read-only"));
+
+    // 3) locate_pk_range 拒绝危险 filter 与未授权临时连接
+    let guard_responses = run_mcp_session(
+        &home,
+        &["--saved-connections-only"],
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {
+                    "name": "locate_pk_range",
+                    "arguments": {
+                        "connection": "src",
+                        "schema": "db_a",
+                        "table": "orders",
+                        "filter": "id IN (SELECT id FROM other)"
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {
+                    "name": "locate_pk_range",
+                    "arguments": {
+                        "connection": { "host": "127.0.0.1", "port": 3306, "username": "root", "password": "x" },
+                        "schema": "db_a",
+                        "table": "orders",
+                        "filter": "created_at >= '2026-11-01'"
+                    }
+                }
+            }),
+        ],
+    );
+    let g1 = guard_responses.iter().find(|r| r["id"] == 20).unwrap();
+    assert_eq!(g1["result"]["isError"], true);
+    assert!(g1["result"]["structuredContent"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("SELECT"));
+    let g2 = guard_responses.iter().find(|r| r["id"] == 21).unwrap();
+    assert_eq!(g2["result"]["isError"], true);
+    assert!(g2["result"]["structuredContent"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("--saved-connections-only"));
 
     let _ = std::fs::remove_dir_all(&home);
 }

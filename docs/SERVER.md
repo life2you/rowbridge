@@ -59,16 +59,21 @@ rowbridge-cli connections test 生产只读
 rowbridge-cli connections list
 ```
 
-### 第二步：表结构对比与预检
+### 第二步：表结构对比、索引寻界与预检
 
 ```bash
-# 只读深度对比结构差异（省略 --table 则对比整库）
+# 1. 只读深度对比结构差异（省略 --table 则对比整库）
 rowbridge-cli --src-conn 生产只读 --dst-conn AI服务5.7 \
   diff --from erp --to erp --table orders --ignore-collation
 
-# 仅预检，查看预计行数与建表/补列 DDL
+# 2. 大表按业务条件同步前，先走索引低成本定位最小/最大主键（内置 EXPLAIN 拦截全表/全索引扫描）
+rowbridge-cli --src-conn 生产只读 --json locate-pk \
+  --schema erp --table orders \
+  --filter "created_at >= '2026-11-01 00:00:00' AND created_at < '2026-11-08 00:00:00'"
+
+# 3. 仅预检，查看预计行数与建表/补列 DDL（带入上一步得到的 start_id / end_id）
 rowbridge-cli --src-conn 生产只读 --dst-conn AI服务5.7 \
-  sync --from erp --to erp --table orders --dry-run
+  sync --from erp --to erp --table orders --start-id 1000000 --end-id 1050000 --dry-run
 ```
 
 ### 第三步：执行同步（支持脱离 SSH 后台跑 & 声明式任务文件）

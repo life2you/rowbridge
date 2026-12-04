@@ -19,13 +19,14 @@ use rowbridge_core::config::{
 };
 use rowbridge_core::connections::{self, SavedConnection};
 use rowbridge_core::engine::{self, Event, EventSink, PauseController};
+use rowbridge_core::introspect;
+use rowbridge_core::pk_range::{self, LocatePkRangeRequest};
 use rowbridge_core::preflight::{self, PreflightReport};
 use rowbridge_core::schema_diff::{self, DiffOptions, DiffTableSpec};
 use rowbridge_core::store::{
     self, ResumeTaskConfig, StoreShardProgress, StoreTableProgress, TaskStartMeta,
 };
 use rowbridge_core::verify::{self, VerifyTableSpec};
-use rowbridge_core::introspect;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -113,6 +114,31 @@ enum Cmd {
         schema: String,
         #[arg(long)]
         table: String,
+    },
+    /// 低成本走索引定位表的最小/最大主键 ID（执行前自动 EXPLAIN，默认拦截全表/全索引扫描）
+    LocatePk {
+        #[arg(long)]
+        schema: String,
+        #[arg(long)]
+        table: String,
+        /// 可选 SQL WHERE 条件表达式（不含 WHERE，如 `created_at >= '2026-11-01' AND created_at < '2026-11-08'`）
+        #[arg(long)]
+        filter: Option<String>,
+        /// 可选强制指定索引名（FORCE INDEX）
+        #[arg(long)]
+        index_hint: Option<String>,
+        /// EXPLAIN 预估扫描行数安全上限（默认 500000）
+        #[arg(long)]
+        max_explain_rows: Option<u64>,
+        /// 放行全表/全索引扫描（仅限已确认的小表）
+        #[arg(long)]
+        allow_full_scan: bool,
+        /// 仅执行 EXPLAIN 与索引诊断，不查实际数据
+        #[arg(long)]
+        dry_run: bool,
+        /// 单句查询超时毫秒数（默认 8000，上限 30000）
+        #[arg(long)]
+        timeout_ms: Option<u64>,
     },
     /// 仅同步表结构（自动建库、建表、补齐新增列，不搬运数据）
     Schema {
@@ -824,6 +850,80 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Ok(pk) => println!("可同步主键: {} ({})", pk.name, pk.column_type),
                             Err(e) => println!("不可同步: {e}"),
                         }
+                    }
+                }
+                Cmd::LocatePk {
+                    schema,
+                    table,
+                    filter,
+                    index_hint,
+                    max_explain_rows,
+                    allow_full_scan,
+                    dry_run,
+                    timeout_ms,
+                } => {
+                    let mut c = mysql_async::Conn::new(src.to_url()?).await?;
+                    let req = LocatePkRangeRequest {
+                        schema,
+                        table,
+                        filter,
+                        index_hint,
+                        max_explain_rows,
+                        allow_full_scan,
+                        dry_run,
+                        timeout_ms,
+                    };
+                    let rep = pk_range::locate_pk_range(&mut c, &req).await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&rep)?);
+                    } else {
+                        println!(
+                            "{}.{}  PK={} ({})  估算总行数={}  耗时={}ms",
+                            rep.schema,
+                            rep.table,
+                            rep.pk_column,
+                            rep.pk_type,
+                            rep.table_rows_estimate,
+                            rep.elapsed_ms
+                        );
+                        println!(
+                            "EXPLAIN: type={}  key={}  rows={}  covering={}  extra={}",
+                            rep.explain.access_type.as_deref().unwrap_or("NULL"),
+                            rep.explain.key.as_deref().unwrap_or("NULL"),
+                            rep.explain
+                                .rows
+                                .map(|r| r.to_string())
+                                .unwrap_or_else(|| "NULL".into()),
+                            rep.explain.covering_index,
+                            rep.explain.extra.as_deref().unwrap_or("-")
+                        );
+                        if rep.blocked {
+                            eprintln!(
+                                "[BLOCKED] {}",
+                                rep.block_reason
+                                    .as_deref()
+                                    .unwrap_or("未满足低成本索引查询门槛")
+                            );
+                        } else if !rep.executed {
+                            println!("DRY-RUN 通过：执行计划满足低成本索引门槛，未执行实际查询。");
+                        } else if rep.empty {
+                            println!("区间结果: 空（当前条件下无匹配记录）");
+                        } else {
+                            println!(
+                                "区间结果: start_id={}  end_id={}  pk_span={}",
+                                rep.min_id.as_deref().unwrap_or("-"),
+                                rep.max_id.as_deref().unwrap_or("-"),
+                                rep.pk_span
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| "-".into())
+                            );
+                        }
+                        for w in &rep.warnings {
+                            eprintln!("  [WARN] {w}");
+                        }
+                    }
+                    if rep.blocked {
+                        std::process::exit(2);
                     }
                 }
                 Cmd::Schema { from, to, tables } => {

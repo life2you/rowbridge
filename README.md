@@ -47,6 +47,7 @@ LIMIT ?                 -- 必须
 | 多表/单表并行 | 可配表级并发（默认 2）与单表主键区间多线程分片 |
 | 实时进度与跨进程管控 | 每表与分片行数/游标/速率，GUI「进行中」实时展示并可直接暂停/继续/取消 MCP 与 CLI 外部任务 |
 | 断点续跑与僵尸治理 | 自动识别异常退出的进程并标为「已中断」，支持在界面「一键续跑」从目标 `MAX(id)` 继续 |
+| 索引寻界 | `locate_pk_range`（MCP）与 `rowbridge-cli locate-pk` 先跑 `EXPLAIN` 拦截全表/全索引扫描，走覆盖索引低成本获取 `[min_id, max_id]` |
 | 一致性核验 | `verify_sync`（MCP）与 `rowbridge-cli verify` 支持只读行数、`MIN/MAX(pk)` 与首尾采样逐列比对 |
 | 任务历史 | SQLite 持久化任务摘要、逐表快照、续跑配置与日志（`~/.RowBridge/rowbridge.db`） |
 
@@ -221,7 +222,7 @@ cargo build -p rowbridge-core --bins
 
 ### MCP Server（供 AI Agent 调用）
 
-项目内置独立的 MCP stdio 服务端 `rowbridge-mcp`（位于 `crates/rowbridge-mcp`），提供 13 个工具供 Antigravity、Claude Code、Codex、Pi、Cursor 等 Agent 客户端调用数据源探测、结构对比（`diff_schema`）、只读预检、表结构同步、分批数据同步（支持脱离会话后台跑与源库限速）、同步后核验及跨进程任务管控。
+项目内置独立的 MCP stdio 服务端 `rowbridge-mcp`（位于 `crates/rowbridge-mcp`），提供 14 个工具供 Antigravity、Claude Code、Codex、Pi、Cursor 等 Agent 客户端调用数据源探测、走索引定位主键边界（`locate_pk_range`）、结构对比（`diff_schema`）、只读预检、表结构同步、分批数据同步（支持脱离会话后台跑与源库限速）、同步后核验及跨进程任务管控。
 
 ```bash
 # 构建 MCP Server

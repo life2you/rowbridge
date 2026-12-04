@@ -8,6 +8,7 @@ use rowbridge_core::config::{ConnConfig, CursorStart, TableTaskConfig, TaskConfi
 use rowbridge_core::connections;
 use rowbridge_core::engine;
 use rowbridge_core::introspect;
+use rowbridge_core::pk_range::{self, LocatePkRangeRequest};
 use rowbridge_core::preflight;
 use rowbridge_core::schema_diff::{self, DiffOptions, DiffTableSpec};
 use rowbridge_core::verify::{self, VerifyTableSpec};
@@ -49,11 +50,12 @@ pub fn server_instructions(policy: &ServerPolicy) -> String {
         "RowBridge MCP Server 提供 MySQL/MariaDB 按单列整型主键分批同步数据与表结构的能力。".to_string(),
         "推荐工作流：".to_string(),
         "1. 调用 list_connections 查看 ~/.RowBridge/connections.json 中已保存的数据源（无需暴露密码）。".to_string(),
-        "2. 调用 list_schemas / list_tables / describe_table 确认库、表与单列整型主键兼容性；如需对比源库与目标库的列/索引/触发器结构差异，调用只读工具 diff_schema（支持单表或整库对比，并输出适配目标版本的建议 DDL）。".to_string(),
-        "3. 执行写入前，务必先调用 preflight_sync 做只读预检，查看兼容性检查项、预计行数与建表/补列 DDL。".to_string(),
-        "4. 如只需建库/建表/补列，调用 sync_schema；如需搬运数据，调用 sync_tables（支持 latest_rows 快捷抽样最新 N 行、max_rows_per_sec/batch_delay_ms 限速保护生产只读库）。".to_string(),
-        "5. 大表同步时，sync_tables 可设 background=true 或 detach=true（脱离当前 Agent 会话在独立子进程持续运行，关闭对话不中断）；随后通过 get_sync_task 查进度、control_sync_task 暂停/继续/取消，也可在 RowBridge.app「进行中」直接实时查看与管控。".to_string(),
-        "6. 同步完成后，可调用 verify_sync 比对源/目标表行数、MIN/MAX 主键与抽样行逐列一致性。".to_string(),
+        "2. 调用 list_schemas / list_tables / describe_table 确认库、表、索引与单列整型主键兼容性；如需对比源库与目标库的列/索引/触发器结构差异，调用只读工具 diff_schema（支持单表或整库对比，并输出适配目标版本的建议 DDL）。".to_string(),
+        "3. 大表按时间或业务条件抽数前，严禁裸传 filter 全表扫主键；必须先调用只读工具 locate_pk_range（内置 EXPLAIN 索引护栏，拦截全表/全索引扫描，优先走 InnoDB 覆盖索引）低成本获取精确的 [min_id, max_id]，再将 start_id/end_id 传给后续预检与同步；仅需最新 N 条无业务过滤时可直接用 latest_rows。".to_string(),
+        "4. 执行写入前，务必先调用 preflight_sync 做只读预检，查看兼容性检查项、预计行数与建表/补列 DDL。".to_string(),
+        "5. 如只需建库/建表/补列，调用 sync_schema；如需搬运数据，调用 sync_tables（支持 start_id/end_id、latest_rows 快捷抽样最新 N 行、max_rows_per_sec/batch_delay_ms 限速保护生产只读库）。".to_string(),
+        "6. 大表同步时，sync_tables 可设 background=true 或 detach=true（脱离当前 Agent 会话在独立子进程持续运行，关闭对话不中断）；随后通过 get_sync_task 查进度、control_sync_task 暂停/继续/取消，也可在 RowBridge.app「进行中」直接实时查看与管控。".to_string(),
+        "7. 同步完成后，可调用 verify_sync 比对源/目标表行数、MIN/MAX 主键与抽样行逐列一致性。".to_string(),
         "安全提醒：已开启 readonly=true 的只读数据源在代码层硬拦截写入；写入默认使用幂等 UPSERT（断点续跑使用 cursor_start='resume'）；truncate_target=true 会先 TRUNCATE 目标表，请务必先与用户确认后再开启。".to_string(),
     ];
     if policy.read_only {
@@ -105,7 +107,7 @@ pub fn list_tool_definitions(policy: &ServerPolicy) -> Vec<ToolDefinition> {
                         },
                         "start_id": { "type": "string", "description": "本表自定义起始主键值（闭区间 >=，填了会自动推导 cursor_start=custom）" },
                         "end_id": { "type": "string", "description": "本表结束主键值（闭区间 <=，不填表示同步到最后）" },
-                        "filter": { "type": "string", "description": "本表附加 SQL WHERE 过滤条件（不含 WHERE 关键字，如 status = 1 AND deleted_at IS NULL）" },
+                        "filter": { "type": "string", "description": "本表附加 SQL WHERE 过滤条件（不含 WHERE 关键字，如 status = 1 AND deleted_at IS NULL）。注意：大表严禁不带 start_id/end_id 裸传 filter，请先调用 locate_pk_range 走索引定位主键边界" },
                         "truncate_target": { "type": "boolean", "description": "同步前是否 TRUNCATE 目标表（高危，需明确确认）" },
                         "create_table": { "type": "boolean", "description": "目标表不存在时是否自动建表" },
                         "strip_foreign_keys": { "type": "boolean", "description": "自动建表时是否剥离外键约束" },
@@ -239,7 +241,7 @@ pub fn list_tool_definitions(policy: &ServerPolicy) -> Vec<ToolDefinition> {
                 "type": "object",
                 "required": ["connection", "schema", "table"],
                 "properties": {
-                    "connection": conn_schema,
+                    "connection": conn_schema.clone(),
                     "schema": { "type": "string", "description": "数据库名" },
                     "table": { "type": "string", "description": "表名" }
                 },
@@ -247,6 +249,58 @@ pub fn list_tool_definitions(policy: &ServerPolicy) -> Vec<ToolDefinition> {
             }),
             annotations: ToolAnnotations {
                 title: "查看表结构详情".into(),
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: true,
+            },
+        },
+        ToolDefinition {
+            name: "locate_pk_range".into(),
+            description: "低成本走索引定位单张表的最小/最大主键 ID（只读）：先跑 EXPLAIN 检查执行计划，默认硬拦截全表扫描（type=ALL）、全索引扫描（type=index）及超大扫描，优先利用 InnoDB 二级覆盖索引快速返回 [min_id, max_id] 与可直接复用的 sync_tables 参数模板。大表按业务条件同步前务必先调用本工具定位 start_id/end_id。".into(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["connection", "schema", "table"],
+                "properties": {
+                    "connection": conn_schema,
+                    "schema": { "type": "string", "description": "数据库名" },
+                    "table": { "type": "string", "description": "表名" },
+                    "filter": {
+                        "type": "string",
+                        "description": "可选：SQL WHERE 条件表达式（不含 WHERE 关键字，如 created_at >= '2026-11-01 00:00:00' AND created_at < '2026-11-08 00:00:00'）。省略时走纯索引端点查询全表 MIN/MAX 主键；建议条件命中二级索引最左前缀且不对索引列套函数"
+                    },
+                    "index_hint": {
+                        "type": "string",
+                        "description": "可选：强制使用的索引名（通过 FORCE INDEX 避免优化器误选全表扫描，需存在于 describe_table 返回的索引列表中）"
+                    },
+                    "max_explain_rows": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": 500000,
+                        "description": "EXPLAIN 预估扫描行数安全上限（超过则拦截以保护数据库负载）"
+                    },
+                    "allow_full_scan": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "是否放行全表/全索引扫描（默认 false；仅在确认为小表时显式设为 true）"
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "设为 true 时仅执行 EXPLAIN 与索引安全检查，不查询实际表数据"
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 500,
+                        "maximum": 30000,
+                        "default": 8000,
+                        "description": "单句查询超时毫秒数"
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ToolAnnotations {
+                title: "走索引定位主键范围".into(),
                 read_only_hint: true,
                 destructive_hint: false,
                 idempotent_hint: true,
@@ -531,6 +585,7 @@ pub fn is_known_tool(name: &str) -> bool {
             | "list_schemas"
             | "list_tables"
             | "describe_table"
+            | "locate_pk_range"
             | "diff_schema"
             | "preflight_sync"
             | "sync_schema"
@@ -557,6 +612,7 @@ pub async fn execute_tool(
         "list_schemas" => handle_list_schemas(arguments, policy).await,
         "list_tables" => handle_list_tables(arguments, policy).await,
         "describe_table" => handle_describe_table(arguments, policy).await,
+        "locate_pk_range" => handle_locate_pk_range(arguments, policy).await,
         "diff_schema" => handle_diff_schema(arguments, policy).await,
         "preflight_sync" => handle_preflight_sync(arguments, policy).await,
         "sync_schema" => {
@@ -614,6 +670,25 @@ struct DescribeTableArgs {
     connection: ConnRef,
     schema: String,
     table: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LocatePkRangeArgs {
+    connection: ConnRef,
+    schema: String,
+    table: String,
+    #[serde(default)]
+    filter: Option<String>,
+    #[serde(default)]
+    index_hint: Option<String>,
+    #[serde(default)]
+    max_explain_rows: Option<u64>,
+    #[serde(default)]
+    allow_full_scan: bool,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1329,6 +1404,63 @@ async fn handle_describe_table(arguments: Value, policy: &ServerPolicy) -> Value
         "copyable_columns": copyable_columns,
         "detail": detail
     }))
+}
+
+async fn handle_locate_pk_range(arguments: Value, policy: &ServerPolicy) -> Value {
+    let args: LocatePkRangeArgs = match serde_json::from_value(arguments) {
+        Ok(a) => a,
+        Err(e) => return tool_err(format!("参数错误: {e}"), None),
+    };
+    let schema = args.schema.trim();
+    let table = args.table.trim();
+    if schema.is_empty() || table.is_empty() {
+        return tool_err("schema 和 table 均不能为空", None);
+    }
+    if let Some(f) = args.filter.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Err(msg) = pk_range::validate_filter_expr(f) {
+            return tool_err(format!("filter 校验未通过: {msg}"), None);
+        }
+    }
+    let resolved = match resolve_conn(&args.connection, policy.saved_connections_only) {
+        Ok(c) => c,
+        Err(e) => return tool_err(e, None),
+    };
+
+    let mut conn = match connect_mysql(&resolved.config, "数据源").await {
+        Ok(c) => c,
+        Err(e) => return tool_err(e, None),
+    };
+    let req = LocatePkRangeRequest {
+        schema: schema.to_string(),
+        table: table.to_string(),
+        filter: args.filter,
+        index_hint: args.index_hint,
+        max_explain_rows: args.max_explain_rows,
+        allow_full_scan: args.allow_full_scan,
+        dry_run: args.dry_run,
+        timeout_ms: args.timeout_ms,
+    };
+    let report = match pk_range::locate_pk_range(&mut conn, &req).await {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = conn.disconnect().await;
+            return tool_err(format!("定位主键范围失败: {e}"), None);
+        }
+    };
+    let _ = conn.disconnect().await;
+
+    let payload = json!({
+        "connection": resolved.label,
+        "report": report
+    });
+    if report.blocked {
+        let msg = report
+            .block_reason
+            .clone()
+            .unwrap_or_else(|| "EXPLAIN 索引安全检查未通过，已拦截执行".into());
+        return tool_err(msg, Some(payload));
+    }
+    tool_ok(payload)
 }
 
 struct PreparedSync {
