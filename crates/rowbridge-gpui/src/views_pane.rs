@@ -541,6 +541,57 @@ impl RowBridgeApp {
             format!("同步表结构 ({})", parts.join(" · "))
         };
 
+        let diff_btn_label = if self.diffing_schema {
+            "对比中…".to_string()
+        } else if self.selected_count() > 0 {
+            format!("结构对比 ({} 表)", self.selected_count())
+        } else {
+            "整库结构对比".to_string()
+        };
+
+        let pf_tab_label = match &self.report {
+            Some(r) => format!("预检与 DDL ({})", r.tables.len()),
+            None => "预检与 DDL".to_string(),
+        };
+        let diff_tab_label = match &self.schema_diff {
+            Some(d) => {
+                let n = d.different_count + d.missing_in_target_count + d.missing_in_source_count;
+                if n > 0 {
+                    format!("结构对比 ({n} 差异)")
+                } else {
+                    "结构对比 (一致)".to_string()
+                }
+            }
+            None => "结构对比".to_string(),
+        };
+
+        let pf_btn = Button::new("dst-mode-pf").xsmall().label(pf_tab_label);
+        let pf_btn = if self.dst_panel_mode == DstPanelMode::Preflight {
+            pf_btn.primary()
+        } else {
+            pf_btn.ghost()
+        }
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.dst_panel_mode = DstPanelMode::Preflight;
+            cx.notify();
+        }));
+
+        let diff_tab_btn = Button::new("dst-mode-diff").xsmall().label(diff_tab_label);
+        let diff_tab_btn = if self.dst_panel_mode == DstPanelMode::Diff {
+            diff_tab_btn.primary()
+        } else {
+            diff_tab_btn.ghost()
+        }
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.dst_panel_mode = DstPanelMode::Diff;
+            cx.notify();
+        }));
+
+        let panel_content = match self.dst_panel_mode {
+            DstPanelMode::Preflight => self.report_block(cx),
+            DstPanelMode::Diff => self.schema_diff_block(cx),
+        };
+
         v_flex()
             .flex_1()
             .min_h_0()
@@ -562,16 +613,42 @@ impl RowBridgeApp {
             .child(stat("待补列", alter.to_string(), warning))
             .child(divider(border))
             .child(
-                Button::new("sync-schema")
-                    .small()
-                    .outline()
-                    .icon(IconName::Replace)
-                    .label(schema_btn_label)
-                    .disabled(dst_ro || !has_schema_work || self.syncing_schema)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.do_sync_schema(cx);
-                        cx.notify();
-                    })),
+                v_flex()
+                    .gap_1p5()
+                    .child(
+                        Button::new("sync-schema")
+                            .small()
+                            .outline()
+                            .icon(IconName::Replace)
+                            .label(schema_btn_label)
+                            .disabled(dst_ro || !has_schema_work || self.syncing_schema)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.do_sync_schema(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("diff-schema-btn")
+                            .small()
+                            .outline()
+                            .icon(IconName::Search)
+                            .label(diff_btn_label)
+                            .tooltip("只读深度对比源/目标表的列类型、可空性、默认值、索引及触发器差异")
+                            .disabled(!self.can_diff_schema())
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.do_diff_schema(cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .p_0p5()
+                    .rounded_md()
+                    .bg(cx.theme().accent)
+                    .child(div().flex_1().child(pf_btn))
+                    .child(div().flex_1().child(diff_tab_btn)),
             )
             .child(
                 div()
@@ -579,7 +656,7 @@ impl RowBridgeApp {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
-                    .child(self.report_block(cx)),
+                    .child(panel_content),
             )
             .into_any_element()
     }
@@ -1735,59 +1812,716 @@ impl RowBridgeApp {
         let muted = cx.theme().muted_foreground;
         let danger = cx.theme().danger;
         let success = cx.theme().success;
+        let warning = cx.theme().warning;
+        let info = cx.theme().info;
+        let border = cx.theme().border;
+        let accent = cx.theme().accent;
+        let card_bg = cx.theme().title_bar;
+        let fg = cx.theme().foreground;
 
         let Some(report) = &self.report else {
             return h_flex()
                 .gap_2()
                 .items_center()
                 .child(Icon::new(IconName::CircleAlert).xsmall().text_color(muted))
-                .child(label("尚未预检", muted))
+                .child(label("尚未预检，点击「预检」查看 DDL 与改写明细", muted))
                 .into_any_element();
         };
 
-        let mut block = v_flex().gap_1();
+        let mut block = v_flex().gap_1p5();
+
+        // 顶部版本摘要与全局预检告警
+        block = block.child(
+            h_flex()
+                .gap_1()
+                .items_center()
+                .flex_wrap()
+                .child(chip(
+                    format!("源 {} → 目标 {}", report.source_version, report.target_version),
+                    muted,
+                    accent,
+                )),
+        );
+        for c in &report.checks {
+            if c.severity == Severity::Ok {
+                continue;
+            }
+            let c_color = match c.severity {
+                Severity::Error => danger,
+                Severity::Warning => warning,
+                _ => muted,
+            };
+            block = block.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(accent)
+                    .text_xs()
+                    .text_color(c_color)
+                    .child(c.message.clone()),
+            );
+        }
+
         for t in &report.tables {
+            let tbl_key = t.table.clone();
+            let expanded = self.expanded_report_tables.contains(&tbl_key);
             let target_display = if t.table == t.target_table {
                 t.table.clone()
             } else {
                 format!("{} → {}", t.table, t.target_table)
             };
-            let (color, icon, text) = if t.syncable {
-                (
-                    success,
-                    IconName::CircleCheck,
-                    format!(
-                        "{target_display} · 预计 {}{} 行",
-                        if t.planned_rows_exact { "" } else { "≈" },
-                        t.planned_rows
-                    ),
-                )
-            } else {
+
+            let warn_cnt = t
+                .checks
+                .iter()
+                .filter(|c| c.severity == Severity::Warning)
+                .count()
+                + t.create_table
+                    .as_ref()
+                    .map(|ct| ct.warnings.len())
+                    .unwrap_or(0);
+            let rewrite_cnt = t
+                .create_table
+                .as_ref()
+                .map(|ct| ct.changes.len())
+                .unwrap_or(0);
+
+            let (color, icon, summary_text) = if !t.syncable {
                 let reason = t
                     .checks
                     .iter()
                     .find(|c| c.severity == Severity::Error)
                     .map(|c| c.message.clone())
                     .unwrap_or_else(|| "不可同步".into());
-                (danger, IconName::CircleX, format!("{} · {reason}", t.table))
+                (danger, IconName::CircleX, format!("{target_display} · {reason}"))
+            } else if warn_cnt > 0 {
+                (
+                    warning,
+                    IconName::CircleAlert,
+                    format!(
+                        "{target_display} · {}{} 行",
+                        if t.planned_rows_exact { "" } else { "≈" },
+                        human_rows(t.planned_rows)
+                    ),
+                )
+            } else {
+                (
+                    success,
+                    IconName::CircleCheck,
+                    format!(
+                        "{target_display} · {}{} 行",
+                        if t.planned_rows_exact { "" } else { "≈" },
+                        human_rows(t.planned_rows)
+                    ),
+                )
             };
-            block = block.child(
+
+            let mut badges = h_flex().gap_1().items_center().flex_wrap();
+            if t.needs_create_table {
+                badges = badges.child(chip("新建表", warning, card_bg));
+            }
+            if !t.alter_sqls.is_empty() {
+                badges = badges.child(chip(format!("补{}列", t.alter_sqls.len()), warning, card_bg));
+            }
+            if rewrite_cnt > 0 {
+                badges = badges.child(chip(format!("改写{rewrite_cnt}"), info, card_bg));
+            }
+            if warn_cnt > 0 {
+                badges = badges.child(chip(format!("{warn_cnt}告警"), warning, card_bg));
+            }
+
+            let toggle_key = tbl_key.clone();
+            let header = v_flex()
+                .id(format!("pf-row-{tbl_key}"))
+                .gap_1()
+                .px_2()
+                .py_1p5()
+                .rounded_md()
+                .bg(accent)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.toggle_report_table(&toggle_key);
+                    cx.notify();
+                }))
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_start()
+                        .child(
+                            Icon::new(if expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .xsmall()
+                            .text_color(muted),
+                        )
+                        .child(Icon::new(icon).xsmall().text_color(color))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(color)
+                                .child(summary_text),
+                        ),
+                )
+                .child(badges);
+
+            let mut item_box = v_flex().gap_1().child(header);
+
+            if expanded {
+                let mut detail = v_flex()
+                    .gap_1p5()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(border)
+                    .bg(accent);
+
+                // 1. 检查项 & 告警清单
+                let visible_checks: Vec<_> = t
+                    .checks
+                    .iter()
+                    .filter(|c| c.severity != Severity::Ok)
+                    .collect();
+                if !visible_checks.is_empty() {
+                    let mut chk_box = v_flex().gap_0p5().child(field_label("检查与告警", muted));
+                    for c in visible_checks {
+                        let (badge_txt, c_col) = match c.severity {
+                            Severity::Error => ("阻塞", danger),
+                            Severity::Warning => ("告警", warning),
+                            _ => ("提示", muted),
+                        };
+                        chk_box = chk_box.child(
+                            h_flex()
+                                .gap_1()
+                                .items_start()
+                                .child(chip(badge_txt, c_col, card_bg))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(fg)
+                                        .child(c.message.clone()),
+                                ),
+                        );
+                    }
+                    detail = detail.child(chk_box);
+                }
+
+                // 2. DDL 改写明细
+                if let Some(ct) = &t.create_table {
+                    if !ct.changes.is_empty() || !ct.warnings.is_empty() {
+                        let mut rw_box =
+                            v_flex().gap_0p5().child(field_label("建表 DDL 改写明细", muted));
+                        for ch in &ct.changes {
+                            rw_box = rw_box.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(info)
+                                    .child(format!("• {}", ch.detail)),
+                            );
+                        }
+                        for w in &ct.warnings {
+                            rw_box = rw_box.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(warning)
+                                    .child(format!("⚠ {w}")),
+                            );
+                        }
+                        detail = detail.child(rw_box);
+                    }
+                }
+
+                // 3. 完整建表 / 补列 DDL 预览 + 复制按钮
+                let mut ddl_parts: Vec<String> = Vec::new();
+                if t.needs_create_table {
+                    if let Some(ct) = &t.create_table {
+                        ddl_parts.push(format!("{};", ct.ddl.trim_end_matches(';')));
+                    }
+                }
+                for alter in &t.alter_sqls {
+                    ddl_parts.push(format!("{};", alter.trim_end_matches(';')));
+                }
+
+                if !ddl_parts.is_empty() {
+                    let full_ddl = ddl_parts.join("\n\n");
+                    let copy_ddl = full_ddl.clone();
+                    let copy_id = format!("copy-pf-ddl-{tbl_key}");
+                    detail = detail.child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(field_label(
+                                        if t.needs_create_table {
+                                            "将执行的建表 DDL"
+                                        } else {
+                                            "将执行的补列 SQL"
+                                        },
+                                        muted,
+                                    ))
+                                    .child(
+                                        Button::new(copy_id)
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::Copy)
+                                            .label("复制 DDL")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copy_ddl.clone(),
+                                                ));
+                                                this.status =
+                                                    Some((true, "已复制 DDL 到剪贴板".into()));
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(format!("pf-ddl-code-{tbl_key}"))
+                                    .max_h(px(220.))
+                                    .overflow_y_scrollbar()
+                                    .p_2()
+                                    .rounded_sm()
+                                    .bg(card_bg)
+                                    .text_xs()
+                                    .font_family("Menlo")
+                                    .text_color(fg)
+                                    .child(full_ddl),
+                            ),
+                    );
+                } else if t.checks.iter().all(|c| c.severity == Severity::Ok) {
+                    detail = detail.child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("目标表结构已兼容，无需建表或补列。"),
+                    );
+                }
+
+                item_box = item_box.child(detail);
+            }
+
+            block = block.child(item_box);
+        }
+
+        block.into_any_element()
+    }
+
+    fn schema_diff_block(&self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let danger = cx.theme().danger;
+        let success = cx.theme().success;
+        let warning = cx.theme().warning;
+        let info = cx.theme().info;
+        let border = cx.theme().border;
+        let accent = cx.theme().accent;
+        let card_bg = cx.theme().title_bar;
+        let fg = cx.theme().foreground;
+
+        if self.diffing_schema {
+            return h_flex()
+                .gap_2()
+                .items_center()
+                .child(Icon::new(IconName::Loader).xsmall().text_color(muted))
+                .child(label("正在只读对比源库与目标库表结构…", muted))
+                .into_any_element();
+        }
+
+        let Some(diff) = &self.schema_diff else {
+            return h_flex()
+                .gap_2()
+                .items_start()
+                .child(Icon::new(IconName::Search).xsmall().text_color(muted))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("点击上方「结构对比」可只读比对列类型、长度收窄、可空性、默认值、索引与触发器差异。"),
+                )
+                .into_any_element();
+        };
+
+        let mut block = v_flex().gap_1p5();
+
+        // 汇总卡片
+        let mut all_ddls: Vec<String> = Vec::new();
+        for t in &diff.tables {
+            if let Some(ct) = &t.suggested_create_ddl {
+                all_ddls.push(format!("{};", ct.ddl.trim_end_matches(';')));
+            }
+            for sql in &t.suggested_alter_sqls {
+                all_ddls.push(format!("{};", sql.trim_end_matches(';')));
+            }
+        }
+        let mut summary_row = h_flex()
+            .gap_1()
+            .items_center()
+            .flex_wrap()
+            .child(chip(format!("一致 {}", diff.identical_count), success, card_bg))
+            .child(chip(
+                format!("差异 {}", diff.different_count),
+                if diff.different_count > 0 { warning } else { muted },
+                card_bg,
+            ))
+            .child(chip(
+                format!("缺表 {}", diff.missing_in_target_count),
+                if diff.missing_in_target_count > 0 { danger } else { muted },
+                card_bg,
+            ));
+        if !diff.extra_target_tables.is_empty() {
+            summary_row = summary_row.child(chip(
+                format!("多表 {}", diff.extra_target_tables.len()),
+                info,
+                card_bg,
+            ));
+        }
+
+        let mut summary_card = v_flex()
+            .gap_1()
+            .p_2()
+            .rounded_md()
+            .bg(accent)
+            .child(
                 h_flex()
-                    .gap_2()
-                    .items_start()
-                    .child(Icon::new(icon).xsmall().text_color(color))
+                    .justify_between()
+                    .items_center()
+                    .child(mono(
+                        format!("{} → {}", diff.source_version, diff.target_version),
+                        muted,
+                    ))
+                    .child(mono(format!("{}ms", diff.elapsed_ms), muted)),
+            )
+            .child(summary_row);
+
+        if !all_ddls.is_empty() {
+            let joined = all_ddls.join("\n\n");
+            summary_card = summary_card.child(
+                Button::new("copy-all-diff-ddl")
+                    .xsmall()
+                    .outline()
+                    .icon(IconName::Copy)
+                    .label(format!("复制全部建议 DDL ({} 条)", all_ddls.len()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(joined.clone()));
+                        this.status = Some((true, "已复制全部建议 DDL 到剪贴板".into()));
+                        cx.notify();
+                    })),
+            );
+        }
+        block = block.child(summary_card);
+
+        if !diff.extra_target_tables.is_empty() {
+            block = block.child(
+                v_flex()
+                    .gap_0p5()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(border)
+                    .bg(accent)
+                    .child(field_label("目标库多出的表（源库不存在）", info))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
                             .text_xs()
-                            .line_clamp(2)
-                            .text_color(color)
-                            .child(text),
+                            .text_color(fg)
+                            .child(diff.extra_target_tables.join(", ")),
                     ),
             );
         }
-        let _ = cx;
+
+        // 逐表差异卡片
+        for t in &diff.tables {
+            let tbl_key = t.table.clone();
+            let expanded = self.expanded_diff_tables.contains(&tbl_key);
+            let (status_color, status_label) = match t.status.as_str() {
+                "identical" => (success, "一致"),
+                "missing_in_target" => (danger, "目标缺表"),
+                "missing_in_source" => (danger, "源表缺失"),
+                _ => (warning, "有差异"),
+            };
+
+            let idx_diffs =
+                t.missing_indexes.len() + t.extra_indexes.len() + t.changed_indexes.len();
+            let mut meta_parts = Vec::new();
+            if t.status == "different" {
+                if !t.missing_columns.is_empty() {
+                    meta_parts.push(format!("缺{}列", t.missing_columns.len()));
+                }
+                if !t.extra_columns.is_empty() {
+                    meta_parts.push(format!("多{}列", t.extra_columns.len()));
+                }
+                if !t.changed_columns.is_empty() {
+                    meta_parts.push(format!("改{}列", t.changed_columns.len()));
+                }
+                if idx_diffs > 0 {
+                    meta_parts.push(format!("索引{idx_diffs}"));
+                }
+            } else if t.status == "missing_in_target" {
+                meta_parts.push(format!("共 {} 列", t.missing_columns.len()));
+            }
+
+            let toggle_key = tbl_key.clone();
+            let header = h_flex()
+                .id(format!("diff-row-{tbl_key}"))
+                .gap_1p5()
+                .items_center()
+                .px_2()
+                .py_1p5()
+                .rounded_md()
+                .bg(accent)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.toggle_diff_table(&toggle_key);
+                    cx.notify();
+                }))
+                .child(
+                    Icon::new(if expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .xsmall()
+                    .text_color(muted),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .child(t.table.clone()),
+                )
+                .child(chip(status_label, status_color, card_bg));
+
+            let mut item_box = v_flex().gap_1().child(header);
+            if !meta_parts.is_empty() && !expanded {
+                item_box = item_box.child(
+                    div()
+                        .pl_5()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(meta_parts.join(" · ")),
+                );
+            }
+
+            if expanded {
+                let mut detail = v_flex()
+                    .gap_1p5()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(border)
+                    .bg(accent);
+
+                if t.status == "identical" {
+                    detail = detail.child(
+                        div()
+                            .text_xs()
+                            .text_color(success)
+                            .child("列定义、索引与触发器均完全一致。"),
+                    );
+                } else {
+                    if t.status == "different" && !t.missing_columns.is_empty() {
+                        let mut sec = v_flex().gap_0p5().child(field_label("目标缺失列", warning));
+                        for c in &t.missing_columns {
+                            sec = sec.child(
+                                div().text_xs().text_color(warning).child(format!(
+                                    "+ {} ({}, {})",
+                                    c.name,
+                                    c.column_type,
+                                    if c.is_nullable { "NULL" } else { "NOT NULL" }
+                                )),
+                            );
+                        }
+                        detail = detail.child(sec);
+                    }
+                    if !t.extra_columns.is_empty() {
+                        let mut sec = v_flex().gap_0p5().child(field_label("目标多出列", info));
+                        for c in &t.extra_columns {
+                            sec = sec.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(info)
+                                    .child(format!("- {} ({})", c.name, c.column_type)),
+                            );
+                        }
+                        detail = detail.child(sec);
+                    }
+                    if !t.changed_columns.is_empty() {
+                        let mut sec = v_flex().gap_1().child(field_label("列定义差异", warning));
+                        for cd in &t.changed_columns {
+                            let risk_badge = cd.risk.as_deref().map(|r| match r {
+                                "narrowed" => ("长度收窄", danger),
+                                "not_null_tightened" => ("非空收紧", danger),
+                                "type_changed" => ("类型变更", warning),
+                                _ => ("差异", warning),
+                            });
+                            let mut row_head = h_flex()
+                                .gap_1()
+                                .items_center()
+                                .flex_wrap()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(fg)
+                                        .child(cd.column.clone()),
+                                )
+                                .child(chip(cd.changed_fields.join(","), muted, card_bg));
+                            if let Some((rt, rc)) = risk_badge {
+                                row_head = row_head.child(chip(rt, rc, card_bg));
+                            }
+                            sec = sec.child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(row_head)
+                                    .child(
+                                        div().text_xs().text_color(muted).child(format!(
+                                            "源: {} · {} · def={:?}",
+                                            cd.source.column_type,
+                                            if cd.source.is_nullable { "NULL" } else { "NOT NULL" },
+                                            cd.source.default.as_deref().unwrap_or("NONE"),
+                                        )),
+                                    )
+                                    .child(
+                                        div().text_xs().text_color(muted).child(format!(
+                                            "目: {} · {} · def={:?}",
+                                            cd.target.column_type,
+                                            if cd.target.is_nullable { "NULL" } else { "NOT NULL" },
+                                            cd.target.default.as_deref().unwrap_or("NONE"),
+                                        )),
+                                    ),
+                            );
+                        }
+                        detail = detail.child(sec);
+                    }
+                    if t.status == "different" && idx_diffs > 0 {
+                        let mut sec = v_flex().gap_0p5().child(field_label("索引差异", info));
+                        for idx in &t.missing_indexes {
+                            sec = sec.child(div().text_xs().text_color(warning).child(format!(
+                                "+ 缺索引 {} ({}{})",
+                                idx.name,
+                                if idx.unique { "UNIQUE " } else { "" },
+                                idx.columns.join(", ")
+                            )));
+                        }
+                        for idx in &t.extra_indexes {
+                            sec = sec.child(div().text_xs().text_color(info).child(format!(
+                                "- 多索引 {} ({}{})",
+                                idx.name,
+                                if idx.unique { "UNIQUE " } else { "" },
+                                idx.columns.join(", ")
+                            )));
+                        }
+                        for idx in &t.changed_indexes {
+                            sec = sec.child(div().text_xs().text_color(warning).child(format!(
+                                "~ 改索引 {}: 源({}{}) → 目({}{})",
+                                idx.name,
+                                if idx.source.unique { "UNIQUE " } else { "" },
+                                idx.source.columns.join(", "),
+                                if idx.target.unique { "UNIQUE " } else { "" },
+                                idx.target.columns.join(", "),
+                            )));
+                        }
+                        detail = detail.child(sec);
+                    }
+                    if !t.missing_triggers.is_empty() || !t.extra_triggers.is_empty() {
+                        let mut sec = v_flex().gap_0p5().child(field_label("触发器差异", muted));
+                        if !t.missing_triggers.is_empty() {
+                            sec = sec.child(div().text_xs().text_color(warning).child(format!(
+                                "源独有: {}",
+                                t.missing_triggers.join(", ")
+                            )));
+                        }
+                        if !t.extra_triggers.is_empty() {
+                            sec = sec.child(div().text_xs().text_color(info).child(format!(
+                                "目标独有: {}",
+                                t.extra_triggers.join(", ")
+                            )));
+                        }
+                        detail = detail.child(sec);
+                    }
+
+                    // 建议 DDL（目标缺表改写结果或补列 SQL）
+                    let mut ddl_parts = Vec::new();
+                    if let Some(ct) = &t.suggested_create_ddl {
+                        for ch in &ct.changes {
+                            detail = detail.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(info)
+                                    .child(format!("• 改写: {}", ch.detail)),
+                            );
+                        }
+                        ddl_parts.push(format!("{};", ct.ddl.trim_end_matches(';')));
+                    }
+                    for alter in &t.suggested_alter_sqls {
+                        ddl_parts.push(format!("{};", alter.trim_end_matches(';')));
+                    }
+                    if !ddl_parts.is_empty() {
+                        let sql_text = ddl_parts.join("\n\n");
+                        let copy_sql = sql_text.clone();
+                        detail = detail.child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(field_label("建议 DDL", muted))
+                                        .child(
+                                            Button::new(format!("copy-diff-ddl-{tbl_key}"))
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::Copy)
+                                                .label("复制 SQL")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(copy_sql.clone()),
+                                                    );
+                                                    this.status = Some((
+                                                        true,
+                                                        "已复制建议 SQL 到剪贴板".into(),
+                                                    ));
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(format!("diff-ddl-code-{tbl_key}"))
+                                        .max_h(px(200.))
+                                        .overflow_y_scrollbar()
+                                        .p_2()
+                                        .rounded_sm()
+                                        .bg(card_bg)
+                                        .text_xs()
+                                        .font_family("Menlo")
+                                        .text_color(fg)
+                                        .child(sql_text),
+                                ),
+                        );
+                    }
+                }
+
+                item_box = item_box.child(detail);
+            }
+
+            block = block.child(item_box);
+        }
+
         block.into_any_element()
     }
 }

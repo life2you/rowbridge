@@ -9,6 +9,7 @@ use rowbridge_core::connections;
 use rowbridge_core::engine;
 use rowbridge_core::introspect;
 use rowbridge_core::preflight;
+use rowbridge_core::schema_diff::{self, DiffOptions, DiffTableSpec};
 use rowbridge_core::verify::{self, VerifyTableSpec};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -48,7 +49,7 @@ pub fn server_instructions(policy: &ServerPolicy) -> String {
         "RowBridge MCP Server 提供 MySQL/MariaDB 按单列整型主键分批同步数据与表结构的能力。".to_string(),
         "推荐工作流：".to_string(),
         "1. 调用 list_connections 查看 ~/.RowBridge/connections.json 中已保存的数据源（无需暴露密码）。".to_string(),
-        "2. 调用 list_schemas / list_tables / describe_table 确认库、表与单列整型主键兼容性。".to_string(),
+        "2. 调用 list_schemas / list_tables / describe_table 确认库、表与单列整型主键兼容性；如需对比源库与目标库的列/索引/触发器结构差异，调用只读工具 diff_schema（支持单表或整库对比，并输出适配目标版本的建议 DDL）。".to_string(),
         "3. 执行写入前，务必先调用 preflight_sync 做只读预检，查看兼容性检查项、预计行数与建表/补列 DDL。".to_string(),
         "4. 如只需建库/建表/补列，调用 sync_schema；如需搬运数据，调用 sync_tables（支持 latest_rows 快捷抽样最新 N 行、max_rows_per_sec/batch_delay_ms 限速保护生产只读库）。".to_string(),
         "5. 大表同步时，sync_tables 可设 background=true 或 detach=true（脱离当前 Agent 会话在独立子进程持续运行，关闭对话不中断）；随后通过 get_sync_task 查进度、control_sync_task 暂停/继续/取消，也可在 RowBridge.app「进行中」直接实时查看与管控。".to_string(),
@@ -246,6 +247,61 @@ pub fn list_tool_definitions(policy: &ServerPolicy) -> Vec<ToolDefinition> {
             }),
             annotations: ToolAnnotations {
                 title: "查看表结构详情".into(),
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: true,
+            },
+        },
+        ToolDefinition {
+            name: "diff_schema".into(),
+            description: "深度对比源库与目标库的表结构差异（只读）：比对缺表/多表、列缺失/多余、列类型与长度收窄、可空性、默认值、Extra、Collation、索引（唯一性与列顺序）及触发器差异，并自动生成适配目标版本的建议建表/补列 DDL。支持单表、多表或整库对比。".into(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["source", "target", "source_schema"],
+                "properties": {
+                    "source": src_schema.clone(),
+                    "target": dst_schema.clone(),
+                    "source_schema": { "type": "string", "description": "源数据库名" },
+                    "target_schema": { "type": "string", "description": "目标数据库名（可选，默认与 source_schema 同名）" },
+                    "tables": {
+                        "type": "array",
+                        "description": "可选：指定要对比的表清单（表名字符串或 { table, dst_table } 对象）；省略或为空时对比整个源库所有非视图表，并列出目标库多出的表",
+                        "items": {
+                            "oneOf": [
+                                { "type": "string" },
+                                {
+                                    "type": "object",
+                                    "required": ["table"],
+                                    "properties": {
+                                        "table": { "type": "string" },
+                                        "dst_table": { "type": "string" }
+                                    },
+                                    "additionalProperties": false
+                                }
+                            ]
+                        }
+                    },
+                    "ignore_collation": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "是否忽略列级 collation 差异（如 8.0 utf8mb4_0900_ai_ci 与 5.7 utf8mb4_general_ci）"
+                    },
+                    "include_extra_tables": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "整库对比时是否列出目标库存在但源库不存在的表"
+                    },
+                    "include_ddl": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "对目标缺失的表/列是否同时返回改写后的建议 CREATE TABLE / ALTER TABLE DDL"
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ToolAnnotations {
+                title: "对比源与目标表结构差异".into(),
                 read_only_hint: true,
                 destructive_hint: false,
                 idempotent_hint: true,
@@ -475,6 +531,7 @@ pub fn is_known_tool(name: &str) -> bool {
             | "list_schemas"
             | "list_tables"
             | "describe_table"
+            | "diff_schema"
             | "preflight_sync"
             | "sync_schema"
             | "sync_tables"
@@ -500,6 +557,7 @@ pub async fn execute_tool(
         "list_schemas" => handle_list_schemas(arguments, policy).await,
         "list_tables" => handle_list_tables(arguments, policy).await,
         "describe_table" => handle_describe_table(arguments, policy).await,
+        "diff_schema" => handle_diff_schema(arguments, policy).await,
         "preflight_sync" => handle_preflight_sync(arguments, policy).await,
         "sync_schema" => {
             if policy.read_only {
@@ -691,6 +749,34 @@ enum VerifyTableInput {
         #[serde(default)]
         filter: Option<String>,
     },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum DiffTableInput {
+    Name(String),
+    Spec {
+        table: String,
+        #[serde(default)]
+        dst_table: Option<String>,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+struct DiffSchemaArgs {
+    source: ConnRef,
+    target: ConnRef,
+    source_schema: String,
+    #[serde(default)]
+    target_schema: Option<String>,
+    #[serde(default)]
+    tables: Vec<DiffTableInput>,
+    #[serde(default)]
+    ignore_collation: bool,
+    #[serde(default = "default_true")]
+    include_extra_tables: bool,
+    #[serde(default = "default_true")]
+    include_ddl: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1644,6 +1730,105 @@ async fn handle_verify_sync(arguments: Value, policy: &ServerPolicy) -> Value {
     }
 }
 
+async fn handle_diff_schema(arguments: Value, policy: &ServerPolicy) -> Value {
+    let args: DiffSchemaArgs = match serde_json::from_value(arguments) {
+        Ok(a) => a,
+        Err(e) => return tool_err(format!("参数错误: {e}"), None),
+    };
+    let src = match resolve_conn(&args.source, policy.saved_connections_only) {
+        Ok(c) => c,
+        Err(e) => return tool_err(e, None),
+    };
+    let dst = match resolve_conn(&args.target, policy.saved_connections_only) {
+        Ok(c) => c,
+        Err(e) => return tool_err(e, None),
+    };
+
+    let source_schema = args.source_schema.trim().to_string();
+    let target_schema = args
+        .target_schema
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&source_schema)
+        .to_string();
+    if source_schema.is_empty() {
+        return tool_err("source_schema 不能为空", None);
+    }
+
+    let mut specs = Vec::with_capacity(args.tables.len());
+    for item in args.tables {
+        match item {
+            DiffTableInput::Name(name) => {
+                let t = name.trim();
+                if t.is_empty() {
+                    return tool_err("表名不能为空", None);
+                }
+                specs.push(DiffTableSpec {
+                    src_schema: source_schema.clone(),
+                    table: t.to_string(),
+                    dst_schema: target_schema.clone(),
+                    dst_table: t.to_string(),
+                });
+            }
+            DiffTableInput::Spec { table, dst_table } => {
+                let t = table.trim();
+                if t.is_empty() {
+                    return tool_err("表名不能为空", None);
+                }
+                let dt = dst_table
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(t)
+                    .to_string();
+                specs.push(DiffTableSpec {
+                    src_schema: source_schema.clone(),
+                    table: t.to_string(),
+                    dst_schema: target_schema.clone(),
+                    dst_table: dt,
+                });
+            }
+        }
+    }
+
+    let mut sc = match connect_mysql(&src.config, "源库").await {
+        Ok(c) => c,
+        Err(e) => return tool_err(e, None),
+    };
+    let mut dc = match connect_mysql(&dst.config, "目标库").await {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = sc.disconnect().await;
+            return tool_err(e, None);
+        }
+    };
+
+    let explicit = if specs.is_empty() {
+        None
+    } else {
+        Some(specs.as_slice())
+    };
+    let opts = DiffOptions {
+        ignore_collation: args.ignore_collation,
+        include_extra_tables: args.include_extra_tables,
+        include_ddl: args.include_ddl,
+    };
+    let res = schema_diff::diff_schema(&mut sc, &mut dc, &source_schema, &target_schema, explicit, &opts).await;
+    let _ = sc.disconnect().await;
+    let _ = dc.disconnect().await;
+
+    match res {
+        Ok(report) => tool_ok(json!({
+            "source": src.label,
+            "target": dst.label,
+            "all_identical": report.all_identical,
+            "report": report
+        })),
+        Err(e) => tool_err(format!("表结构对比失败: {e}"), None),
+    }
+}
+
 fn handle_list_sync_tasks(arguments: Value, tasks: Arc<TaskManager>) -> Value {
     let args: ListSyncTasksArgs = match serde_json::from_value(arguments) {
         Ok(a) => a,
@@ -1745,7 +1930,9 @@ mod tests {
             .map(|t| t.name)
             .collect();
         assert!(names.contains(&"list_connections".to_string()));
+        assert!(names.contains(&"diff_schema".to_string()));
         assert!(names.contains(&"preflight_sync".to_string()));
+        assert!(names.contains(&"verify_sync".to_string()));
         assert!(names.contains(&"get_sync_task".to_string()));
         assert!(!names.contains(&"sync_tables".to_string()));
         assert!(!names.contains(&"sync_schema".to_string()));

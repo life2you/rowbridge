@@ -38,7 +38,8 @@ LIMIT ?                 -- 必须
 |---|---|
 | 连接管理 | 数据源可命名保存，下拉直接切换；支持「只读保护」硬拦截（GUI / MCP / CLI 均禁止写入只读目标）；配置存 `~/.RowBridge/` |
 | 库表浏览 | 库 → 表，显示主键、行数估算，不兼容的表置灰并说明原因 |
-| 结构预检 | 主键合法性、列兼容性、collation 差异、目标缺列、触发器、5.7 语法兼容改写预览 |
+| 结构预检与 DDL 可视化 | 主键合法性、列兼容性、collation 差异、目标缺列、触发器；GUI 支持点击展开查看完整建表/补列 DDL、每一项改写明细并一键复制 |
+| 表结构深度对比 | GUI「结构对比」、MCP `diff_schema` 与 `rowbridge-cli diff` 支持单表或整库只读比对列类型/长度收窄/可空/默认值/索引/触发器差异与建议 DDL |
 | 自动建表 | `SHOW CREATE TABLE` → 改写 → 执行（支持 8.0→5.7 自动剥离 `INVISIBLE` / `CHECK` / `ENCRYPTION` 与 collation 降级） |
 | 缺列自动补 | 目标表比源表少列时，开始同步前按实时结构 `ALTER TABLE ADD COLUMN`（列顺序对齐源表），可在高级选项关闭 |
 | 分批同步与限速 | 自适应批大小、占位符上限、包大小预算、单行降级；支持 `latest_rows` 抽最近 N 条与 `max_rows_per_sec` / `batch_delay_ms` 源库限速 |
@@ -140,8 +141,10 @@ GRANT SELECT, INSERT, UPDATE, CREATE ON db_b.* TO 'user'@'host';
 
 ## 安装
 
+### macOS 桌面版（含 CLI & MCP）
+
 ```bash
-# Homebrew（推荐）
+# Homebrew（推荐，同时安装 RowBridge.app、rowbridge-cli 与 rowbridge-mcp）
 brew install --cask life2you/tap/rowbridge
 
 # 或直接下载 dmg
@@ -153,6 +156,18 @@ brew install --cask life2you/tap/rowbridge
 ```bash
 xattr -cr /Applications/RowBridge.app
 ```
+
+### Linux 服务器版（静态二进制 / Docker，含 CLI & 本机 MCP）
+
+```bash
+# 方式 1：一键安装静态二进制（amd64 / arm64，无 glibc 版本依赖）
+curl -fsSL https://raw.githubusercontent.com/life2you/rowbridge/main/scripts/install-linux.sh | bash
+
+# 方式 2：Docker 多架构镜像
+docker pull ghcr.io/life2you/rowbridge:latest
+```
+
+完整服务器部署、声明式任务文件、`--detach` 脱离 SSH 后台跑与 Crontab 示例见 [docs/SERVER.md](docs/SERVER.md)。
 
 ## 开发
 
@@ -199,11 +214,14 @@ cargo build -p rowbridge-core --bins
 
 # 同步后只读数据核验（行数 + PK 边界 + 首尾采样逐列比对）
 ./target/debug/rowbridge-cli ... verify --from db_a --to db_b --table orders --sample-size 20
+
+# 源/目标表结构深度对比（省略 --table 则对比整库，可加 --fail-on-diff 供 CI 使用）
+./target/debug/rowbridge-cli ... diff --from db_a --to db_b --table orders
 ```
 
 ### MCP Server（供 AI Agent 调用）
 
-项目内置独立的 MCP stdio 服务端 `rowbridge-mcp`（位于 `crates/rowbridge-mcp`），提供 12 个工具供 Antigravity、Claude Code、Codex、Pi、Cursor 等 Agent 客户端调用数据源探测、只读预检、表结构同步、分批数据同步（支持脱离会话后台跑与源库限速）、同步后核验及跨进程任务管控。
+项目内置独立的 MCP stdio 服务端 `rowbridge-mcp`（位于 `crates/rowbridge-mcp`），提供 13 个工具供 Antigravity、Claude Code、Codex、Pi、Cursor 等 Agent 客户端调用数据源探测、结构对比（`diff_schema`）、只读预检、表结构同步、分批数据同步（支持脱离会话后台跑与源库限速）、同步后核验及跨进程任务管控。
 
 ```bash
 # 构建 MCP Server

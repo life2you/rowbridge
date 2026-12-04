@@ -62,9 +62,16 @@ struct File {
     connections: Vec<SavedConnection>,
 }
 
-/// `~/.RowBridge` —— 用户目录下。
+/// 数据与配置目录：优先使用 `ROWBRIDGE_DATA_DIR` 环境变量（适配 Docker 挂卷 / systemd），
+/// 未设置时回退到 `$HOME/.RowBridge`。
 pub fn config_dir() -> Result<PathBuf, String> {
-    let home = std::env::var_os("HOME").ok_or("无法定位用户目录")?;
+    if let Ok(custom) = std::env::var("ROWBRIDGE_DATA_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    let home = std::env::var_os("HOME").ok_or("无法定位用户目录（请设置 HOME 或 ROWBRIDGE_DATA_DIR）")?;
     Ok(PathBuf::from(home).join(".RowBridge"))
 }
 
@@ -89,6 +96,11 @@ fn save(f: &File) -> Result<(), String> {
     let text = serde_json::to_string_pretty(f).map_err(|e| e.to_string())?;
     let tmp = dir.join("connections.json.tmp");
     std::fs::write(&tmp, text).map_err(|e| format!("写入失败: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
     std::fs::rename(&tmp, &p).map_err(|e| format!("保存失败: {e}"))?;
     Ok(())
 }
@@ -174,5 +186,20 @@ mod tests {
         .unwrap();
         assert!(!legacy.readonly);
         assert_eq!(legacy.safe_summary()["readonly"], false);
+    }
+
+    #[test]
+    fn config_dir_prefers_env_override() {
+        let key = "ROWBRIDGE_DATA_DIR";
+        let prev = std::env::var_os(key);
+        std::env::set_var(key, "/tmp/rowbridge-custom-data");
+        assert_eq!(
+            config_dir().unwrap(),
+            PathBuf::from("/tmp/rowbridge-custom-data")
+        );
+        match prev {
+            Some(v) => std::env::set_var(key, v),
+            None => std::env::remove_var(key),
+        }
     }
 }

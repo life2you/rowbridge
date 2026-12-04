@@ -130,7 +130,7 @@ fn stdio_initialize_tools_and_redacted_connections() {
     assert_eq!(responses[0]["result"]["protocolVersion"], "2025-06-18");
 
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 13);
     for t in tools {
         assert!(t["name"].is_string());
         assert!(t["description"].is_string());
@@ -238,7 +238,8 @@ fn stdio_policy_guards_block_restricted_operations() {
         ],
     );
     let ro_tools = ro_responses[0]["result"]["tools"].as_array().unwrap();
-    assert_eq!(ro_tools.len(), 9);
+    assert_eq!(ro_tools.len(), 10);
+    assert!(ro_tools.iter().any(|t| t["name"] == "diff_schema"));
     assert!(ro_tools.iter().all(|t| t["name"] != "sync_tables"));
     assert_eq!(ro_responses[1]["result"]["isError"], true);
     assert!(ro_responses[1]["result"]["structuredContent"]["error"]

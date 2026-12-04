@@ -6,6 +6,22 @@ on:
   pull_request:
 
 jobs:
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Linux 测试与静态检查（CLI + MCP）
+        run: |
+          cargo test -p rowbridge-core --all-targets
+          cargo test -p rowbridge-mcp --all-targets
+          cargo clippy -p rowbridge-mcp --all-targets --no-deps -- -D warnings
+          bash -n scripts/install-linux.sh
+
   test:
     runs-on: macos-latest
     steps:

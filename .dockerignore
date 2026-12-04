@@ -1,0 +1,14 @@
+.git
+target
+dist
+dist-gpui
+dist-release
+node_modules
+docs/screenshots
+tests/e2e
+src
+src-tauri/icons
+src-tauri/target
+*.dmg
+*.log
+.DS_Store

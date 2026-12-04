@@ -1132,3 +1132,115 @@ async fn mcp_v09_latest_rows_ratelimit_verify_and_detach() {
     }
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[tokio::test]
+#[ignore = "需要本机 3307/3308 双测试 MySQL 实例"]
+async fn mcp_diff_schema_detects_columns_indexes_and_missing_tables() {
+    let home = make_temp_home("diff-schema");
+    {
+        let mut src = mysql_conn(3307).await;
+        let mut dst = mysql_conn(3308).await;
+        src.query_drop("DROP DATABASE IF EXISTS db_diff_src")
+            .await
+            .unwrap();
+        dst.query_drop("DROP DATABASE IF EXISTS db_diff_dst")
+            .await
+            .unwrap();
+        src.query_drop("CREATE DATABASE db_diff_src").await.unwrap();
+        dst.query_drop("CREATE DATABASE db_diff_dst").await.unwrap();
+
+        src.query_drop(
+            "CREATE TABLE db_diff_src.t_same (id BIGINT PRIMARY KEY, title VARCHAR(64) NOT NULL)",
+        )
+        .await
+        .unwrap();
+        dst.query_drop(
+            "CREATE TABLE db_diff_dst.t_same (id BIGINT PRIMARY KEY, title VARCHAR(64) NOT NULL)",
+        )
+        .await
+        .unwrap();
+
+        src.query_drop(
+            "CREATE TABLE db_diff_src.t_diff (
+                id BIGINT PRIMARY KEY,
+                name VARCHAR(128) NULL,
+                email VARCHAR(128) NOT NULL DEFAULT '',
+                UNIQUE KEY uk_email (email)
+            )",
+        )
+        .await
+        .unwrap();
+        dst.query_drop(
+            "CREATE TABLE db_diff_dst.t_diff (
+                id BIGINT PRIMARY KEY,
+                name VARCHAR(64) NOT NULL,
+                extra_col INT DEFAULT 0,
+                KEY idx_extra (extra_col)
+            )",
+        )
+        .await
+        .unwrap();
+
+        src.query_drop("CREATE TABLE db_diff_src.t_missing (id BIGINT PRIMARY KEY, v INT)")
+            .await
+            .unwrap();
+        dst.query_drop("CREATE TABLE db_diff_dst.t_dst_only (id BIGINT PRIMARY KEY)")
+            .await
+            .unwrap();
+
+        let _ = src.disconnect().await;
+        let _ = dst.disconnect().await;
+    }
+
+    // 即使在 --read-only 模式下 diff_schema 也必须可用
+    let mut client = McpClient::spawn(&home, &["--saved-connections-only", "--read-only"]);
+    let res = client.call_tool(
+        "diff_schema",
+        json!({
+            "source": "src_3307",
+            "target": "dst_3308",
+            "source_schema": "db_diff_src",
+            "target_schema": "db_diff_dst"
+        }),
+    );
+    assert_eq!(res["isError"], false, "diff_schema 失败: {res}");
+    assert_eq!(res["structuredContent"]["all_identical"], false);
+    let rep = &res["structuredContent"]["report"];
+    assert_eq!(rep["identical_count"], 1);
+    assert_eq!(rep["different_count"], 1);
+    assert_eq!(rep["missing_in_target_count"], 1);
+    assert_eq!(rep["extra_target_tables"], json!(["t_dst_only"]));
+
+    let tables = rep["tables"].as_array().unwrap();
+    let t_diff = tables.iter().find(|t| t["table"] == "t_diff").unwrap();
+    assert_eq!(t_diff["status"], "different");
+    assert_eq!(t_diff["missing_columns"][0]["name"], "email");
+    assert_eq!(t_diff["extra_columns"][0]["name"], "extra_col");
+    assert_eq!(t_diff["changed_columns"][0]["column"], "name");
+    assert_eq!(t_diff["changed_columns"][0]["risk"], "narrowed");
+    assert_eq!(t_diff["missing_indexes"][0]["name"], "uk_email");
+    assert_eq!(t_diff["extra_indexes"][0]["name"], "idx_extra");
+    assert!(t_diff["suggested_alter_sqls"][0]
+        .as_str()
+        .unwrap()
+        .contains("ADD COLUMN `email`"));
+
+    let t_miss = tables.iter().find(|t| t["table"] == "t_missing").unwrap();
+    assert_eq!(t_miss["status"], "missing_in_target");
+    assert!(t_miss["suggested_create_ddl"]["ddl"]
+        .as_str()
+        .unwrap()
+        .contains("`db_diff_dst`.`t_missing`"));
+
+    client.close();
+
+    {
+        let mut src = mysql_conn(3307).await;
+        let mut dst = mysql_conn(3308).await;
+        let _ = src.query_drop("DROP DATABASE IF EXISTS db_diff_src").await;
+        let _ = dst.query_drop("DROP DATABASE IF EXISTS db_diff_dst").await;
+        let _ = src.disconnect().await;
+        let _ = dst.disconnect().await;
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}

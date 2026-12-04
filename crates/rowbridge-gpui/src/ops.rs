@@ -12,6 +12,7 @@ use rowbridge_core::engine::{
 };
 use rowbridge_core::introspect::{self, ColumnInfo, SchemaInfo};
 use rowbridge_core::preflight::{self, PreflightReport};
+use rowbridge_core::schema_diff::{self, DiffOptions, DiffTableSpec, SchemaDiffReport};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -169,6 +170,29 @@ pub async fn run_sync_schema(
     engine::sync_schema(&cfg, &report)
         .await
         .map_err(|e| e.to_string())
+}
+
+pub async fn run_diff_schema(
+    src_cfg: ConnConfig,
+    dst_cfg: ConnConfig,
+    src_schema: String,
+    dst_schema: String,
+    tables: Option<Vec<DiffTableSpec>>,
+    opts: DiffOptions,
+) -> Result<SchemaDiffReport, String> {
+    let mut sc = connect(&src_cfg)
+        .await
+        .map_err(|e| format!("源库: {e}"))?;
+    let mut dc = connect(&dst_cfg)
+        .await
+        .map_err(|e| format!("目标库: {e}"))?;
+    let explicit = tables.as_deref().filter(|t| !t.is_empty());
+    let res = schema_diff::diff_schema(&mut sc, &mut dc, &src_schema, &dst_schema, explicit, &opts)
+        .await
+        .map_err(|e| e.to_string());
+    let _ = sc.disconnect().await;
+    let _ = dc.disconnect().await;
+    res
 }
 
 /// 一次同步任务的句柄。

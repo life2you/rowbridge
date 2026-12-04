@@ -1,6 +1,6 @@
 //! RowBridge 主视图状态与动作（GPUI 版）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -10,6 +10,7 @@ use rowbridge_core::connections::{self, SavedConnection};
 use rowbridge_core::engine::Event;
 use rowbridge_core::introspect::{ColumnInfo, SchemaInfo};
 use rowbridge_core::preflight::PreflightReport;
+use rowbridge_core::schema_diff::{DiffOptions, DiffTableSpec, SchemaDiffReport};
 use rowbridge_core::store;
 use tokio_util::sync::CancellationToken;
 
@@ -59,6 +60,11 @@ pub struct RowBridgeApp {
     pub(crate) selected_task_id: Option<String>,
 
     pub(crate) report: Option<PreflightReport>,
+    pub(crate) expanded_report_tables: HashSet<String>,
+    pub(crate) schema_diff: Option<SchemaDiffReport>,
+    pub(crate) expanded_diff_tables: HashSet<String>,
+    pub(crate) diffing_schema: bool,
+    pub(crate) dst_panel_mode: DstPanelMode,
     pub(crate) preflighting: bool,
     pub(crate) syncing_schema: bool,
     pub(crate) logs: Vec<LogEntry>,
@@ -186,6 +192,11 @@ impl RowBridgeApp {
             tasks,
             selected_task_id: None,
             report: None,
+            expanded_report_tables: HashSet::new(),
+            schema_diff: None,
+            expanded_diff_tables: HashSet::new(),
+            diffing_schema: false,
+            dst_panel_mode: DstPanelMode::Preflight,
             preflighting: false,
             syncing_schema: false,
             logs: Vec::new(),
@@ -652,8 +663,29 @@ impl RowBridgeApp {
         }
     }
 
+    pub(crate) fn can_diff_schema(&self) -> bool {
+        self.src_schema.is_some()
+            && (self.dst_schema.is_some() || self.dst_schema_wanted.is_some())
+            && !self.diffing_schema
+    }
+
     pub(crate) fn invalidate_report(&mut self) {
         self.report = None;
+        self.expanded_report_tables.clear();
+        self.schema_diff = None;
+        self.expanded_diff_tables.clear();
+    }
+
+    pub(crate) fn toggle_report_table(&mut self, table: &str) {
+        if !self.expanded_report_tables.remove(table) {
+            self.expanded_report_tables.insert(table.to_string());
+        }
+    }
+
+    pub(crate) fn toggle_diff_table(&mut self, table: &str) {
+        if !self.expanded_diff_tables.remove(table) {
+            self.expanded_diff_tables.insert(table.to_string());
+        }
     }
 
     pub(crate) fn push_log(&mut self, level: &str, message: impl Into<String>) {
@@ -1344,6 +1376,26 @@ impl RowBridgeApp {
                             format!("预检完成：{} 张表，{} 张阻塞", report.tables.len(), blocked),
                         );
                         let passed = blocked == 0 && !report.any_blocking_error();
+                        this.dst_panel_mode = DstPanelMode::Preflight;
+                        this.expanded_report_tables.clear();
+                        // 小批量预检时自动展开存在 DDL 改写、告警或阻塞的表，开箱可见改写明细
+                        if report.tables.len() <= 3 {
+                            for pf in &report.tables {
+                                let has_detail = pf.needs_create_table
+                                    || !pf.alter_sqls.is_empty()
+                                    || !pf.syncable
+                                    || pf.checks.iter().any(|c| {
+                                        matches!(
+                                            c.severity,
+                                            rowbridge_core::preflight::Severity::Warning
+                                                | rowbridge_core::preflight::Severity::Error
+                                        )
+                                    });
+                                if has_detail {
+                                    this.expanded_report_tables.insert(pf.table.clone());
+                                }
+                            }
+                        }
                         this.report = Some(report);
                         this.status = Some((
                             passed,
@@ -1364,8 +1416,94 @@ impl RowBridgeApp {
                     }
                     Err(e) => {
                         this.report = None;
+                        this.expanded_report_tables.clear();
                         this.status = Some((false, format!("预检失败：{e}").into()));
                         this.push_log("error", format!("预检失败：{e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn do_diff_schema(&mut self, cx: &mut Context<Self>) {
+        let Some(src_schema) = self.src_schema.clone() else {
+            self.status = Some((false, "请先选择源数据库".into()));
+            return;
+        };
+        let Some(dst_schema) = self
+            .dst_schema
+            .clone()
+            .or_else(|| self.dst_schema_wanted.clone())
+        else {
+            self.status = Some((false, "请先选择目标数据库".into()));
+            return;
+        };
+
+        let selected: Vec<DiffTableSpec> = self
+            .tables
+            .iter()
+            .filter(|t| t.selected)
+            .map(|t| DiffTableSpec {
+                src_schema: src_schema.clone(),
+                table: t.name.clone(),
+                dst_schema: dst_schema.clone(),
+                dst_table: t.name.clone(),
+            })
+            .collect();
+        let tables_arg = if selected.is_empty() {
+            None
+        } else {
+            Some(selected)
+        };
+
+        let src_cfg = self.src.conn_config(cx);
+        let dst_cfg = self.dst.conn_config(cx);
+        self.diffing_schema = true;
+        self.dst_panel_mode = DstPanelMode::Diff;
+        self.status = None;
+
+        let rx = ops::spawn(ops::run_diff_schema(
+            src_cfg,
+            dst_cfg,
+            src_schema,
+            dst_schema,
+            tables_arg,
+            DiffOptions::default(),
+        ));
+        cx.spawn(async move |this, cx| {
+            let result = rx.await.unwrap_or_else(|e| Err(format!("任务中断: {e}")));
+            let _ = this.update(cx, |this, cx| {
+                this.diffing_schema = false;
+                match result {
+                    Ok(diff) => {
+                        let summary = format!(
+                            "结构对比完成：一致 {} / 差异 {} / 目标缺表 {} / 目标多表 {} ({}ms)",
+                            diff.identical_count,
+                            diff.different_count,
+                            diff.missing_in_target_count,
+                            diff.extra_target_tables.len(),
+                            diff.elapsed_ms
+                        );
+                        this.push_log("info", summary.clone());
+                        this.expanded_diff_tables.clear();
+                        for t in diff
+                            .tables
+                            .iter()
+                            .filter(|t| t.status != "identical")
+                            .take(5)
+                        {
+                            this.expanded_diff_tables.insert(t.table.clone());
+                        }
+                        let ok = diff.all_identical;
+                        this.schema_diff = Some(diff);
+                        this.status = Some((ok, summary.into()));
+                    }
+                    Err(e) => {
+                        this.schema_diff = None;
+                        this.status = Some((false, format!("结构对比失败：{e}").into()));
+                        this.push_log("error", format!("结构对比失败：{e}"));
                     }
                 }
                 cx.notify();

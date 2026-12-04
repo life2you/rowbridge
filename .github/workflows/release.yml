@@ -7,15 +7,16 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "要发布的 tag，如 v0.2.0"
+        description: "要发布的 tag，如 v0.10.0"
         required: true
         type: string
 
 permissions:
   contents: write
+  packages: write
 
 jobs:
-  build:
+  build-macos:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -43,7 +44,7 @@ jobs:
           cargo test -p rowbridge-core --all-targets
           cargo test -p rowbridge-mcp --all-targets
 
-      # 发布的是原生的 GPUI 界面（crates/rowbridge-gpui），不再构建 Tauri/WebView 版本。
+      # 发布的是原生的 GPUI 界面（crates/rowbridge-gpui），同时内含 rowbridge-mcp 与 rowbridge-cli。
       - name: 构建原生应用
         run: ./scripts/bundle-gpui.sh --release
 
@@ -53,7 +54,6 @@ jobs:
           [ -n "${{ inputs.tag }}" ] && VER="${{ inputs.tag }}"
           VER="${VER#v}"
           APP=dist-gpui/RowBridge.app
-          # bundle-gpui.sh 的版本取自 Cargo.toml，这里再核对一次，防止发错版本
           APP_VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")
           echo "app 版本：$APP_VER（期望 $VER）"
           [ "$APP_VER" = "$VER" ] || { echo "::error::app 版本与 tag 不一致"; exit 1; }
@@ -64,9 +64,78 @@ jobs:
           hdiutil create -volname "RowBridge" -srcfolder "$STAGE" -ov -format UDZO \
             "dist-release/RowBridge_${VER}_aarch64.dmg"
           rm -rf "$STAGE"
-          shasum -a 256 dist-release/*.dmg | tee dist-release/SHA256SUMS
 
-      - name: 发布
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist-release/*.dmg
+
+  build-linux:
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: rust:1-alpine
+    steps:
+      - name: 安装 musl 编译依赖
+        run: apk add --no-cache musl-dev gcc git tar
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: 测试并构建静态 Linux 二进制（rowbridge-cli + rowbridge-mcp）
+        run: |
+          cargo test -p rowbridge-core --lib
+          cargo test -p rowbridge-mcp --all-targets
+          TARGET="$(rustc -vV | awk '/^host:/ {print $2}')"
+          export RUSTFLAGS="-C target-feature=+crt-static"
+          export CARGO_PROFILE_RELEASE_LTO=thin
+          cargo build --release --locked --target "$TARGET" -p rowbridge-core --bin rowbridge-cli
+          cargo build --release --locked --target "$TARGET" -p rowbridge-mcp --bin rowbridge-mcp
+          strip "target/$TARGET/release/rowbridge-cli" "target/$TARGET/release/rowbridge-mcp"
+          cp "target/$TARGET/release/rowbridge-cli" ./rowbridge-cli
+          cp "target/$TARGET/release/rowbridge-mcp" ./rowbridge-mcp
+          ./rowbridge-cli --version
+          ./rowbridge-mcp --version
+
+      - name: 打包 Linux tar.gz
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          STAGE="dist-linux/stage"
+          mkdir -p "$STAGE" dist-release
+          cp ./rowbridge-cli "$STAGE/"
+          cp ./rowbridge-mcp "$STAGE/"
+          cp README.md docs/SERVER.md docs/MCP.md "$STAGE/"
+          [ -f LICENSE ] && cp LICENSE "$STAGE/" || true
+          tar -czf "dist-release/rowbridge_${VER}_linux_${{ matrix.arch }}.tar.gz" -C "$STAGE" .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: dist-release/*.tar.gz
+
+  publish-release:
+    needs: [build-macos, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-all
+          merge-multiple: true
+
+      - name: 生成统一 SHA256SUMS
+        run: |
+          cd dist-all
+          sha256sum *.dmg *.tar.gz | tee SHA256SUMS
+
+      - name: 发布 GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
@@ -74,5 +143,36 @@ jobs:
           draft: false
           generate_release_notes: true
           files: |
-            dist-release/*.dmg
-            dist-release/SHA256SUMS
+            dist-all/*.dmg
+            dist-all/*.tar.gz
+            dist-all/SHA256SUMS
+
+  publish-docker:
+    needs: [build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 推送多架构 Docker 镜像（amd64 + arm64）
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/life2you/rowbridge:${{ inputs.tag || github.ref_name }}
+            ghcr.io/life2you/rowbridge:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

@@ -38,6 +38,10 @@ struct Args {
     )]
     default_wait_seconds: u64,
 
+    /// 自定义数据与配置目录（默认 ~/.RowBridge，适配 Docker 挂卷与服务器目录）
+    #[arg(long, env = "ROWBRIDGE_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+
     /// 内部参数：独立后台脱离进程执行同步任务（由 sync_tables detach=true 拉起）
     #[arg(long, hide = true)]
     run_detached_task: Option<PathBuf>,
@@ -46,6 +50,10 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+
+    if let Some(dir) = &args.data_dir {
+        std::env::set_var("ROWBRIDGE_DATA_DIR", dir);
+    }
 
     if let Err(e) = connections::init() {
         eprintln!("[rowbridge-mcp] 初始化配置目录失败（继续启动）: {e}");

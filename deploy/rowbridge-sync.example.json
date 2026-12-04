@@ -1,0 +1,32 @@
+{
+  "source": "生产只读",
+  "target": "AI服务5.7",
+  "source_schema": "erp",
+  "target_schema": "erp",
+  "tables": [
+    "dict_config",
+    {
+      "table": "orders",
+      "cursor_start": "resume",
+      "table_parallelism": 2
+    },
+    {
+      "table": "order_logs",
+      "latest_rows": 50000
+    }
+  ],
+  "options": {
+    "parallelism": 2,
+    "batch_size": 1000,
+    "write_mode": "upsert",
+    "max_rows_per_sec": 5000,
+    "batch_delay_ms": 20,
+    "create_database": true,
+    "create_table": true,
+    "add_missing_columns": true,
+    "strip_foreign_keys": true,
+    "strip_auto_increment": true,
+    "map_collation": true,
+    "compat_57_ddl": true
+  }
+}

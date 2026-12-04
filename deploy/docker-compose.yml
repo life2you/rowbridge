@@ -1,0 +1,27 @@
+# RowBridge Linux 服务器本机部署示例（纯命令行 + 本机 MCP）
+#
+# 1. 初始化数据源（密码通过环境变量传入，不落命令行历史）：
+#    MYSQL_PWD='xxx' docker compose -f deploy/docker-compose.yml run --rm -e MYSQL_PWD \
+#      rowbridge connections add --name prod_ro --host 10.0.0.10 --port 3306 --user reader --pass-env MYSQL_PWD --readonly
+#
+# 2. 按声明式任务文件执行预检 / 同步 / 核验：
+#    docker compose -f deploy/docker-compose.yml run --rm rowbridge sync --config /jobs/sync.json --dry-run
+#    docker compose -f deploy/docker-compose.yml run --rm rowbridge sync --config /jobs/sync.json
+#
+# 3. 作为本机 stdio MCP Server 供服务器上的 AI Agent 调用：
+#    docker compose -f deploy/docker-compose.yml run --rm -T --entrypoint rowbridge-mcp \
+#      rowbridge --saved-connections-only --disable-truncate
+
+services:
+  rowbridge:
+    image: ghcr.io/life2you/rowbridge:latest
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    network_mode: host
+    environment:
+      ROWBRIDGE_DATA_DIR: /data
+      TZ: Asia/Shanghai
+    volumes:
+      - ./data:/data
+      - ./jobs:/jobs:ro

@@ -423,6 +423,13 @@ pub enum Tab {
     Log,
 }
 
+/// 右侧目标面板展示模式：预检与 DDL 改写详情 vs 源/目标结构对比。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DstPanelMode {
+    Preflight,
+    Diff,
+}
+
 /// 任务状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskStatus {
