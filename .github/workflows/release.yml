@@ -79,30 +79,41 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    container:
-      image: rust:1-alpine
     steps:
-      - name: 安装 musl 编译依赖
-        run: apk add --no-cache musl-dev gcc git tar
-
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
 
-      - name: 测试并构建静态 Linux 二进制（rowbridge-cli + rowbridge-mcp）
+      # 不使用 job-level container: rust:1-alpine，因为 GitHub Actions 的 JS Action
+      # 在 arm64 runner 上不支持 Alpine 容器；改在 Ubuntu 宿主机内直接通过 docker run
+      # 使用 rust:1-alpine 编译静态 musl 二进制（x86_64 与 aarch64 均为原生编译）。
+      - name: 在 rust:1-alpine 容器内测试并构建静态 Linux 二进制
         run: |
+          mkdir -p dist-bin
+          docker run --rm -i \
+            -v "$PWD:/src" \
+            -w /src \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            rust:1-alpine sh -e <<'EOF'
+          apk add --no-cache musl-dev gcc
+          export CARGO_TARGET_DIR=/tmp/target
           cargo test -p rowbridge-core --lib
           cargo test -p rowbridge-mcp --all-targets
           TARGET="$(rustc -vV | awk '/^host:/ {print $2}')"
           export RUSTFLAGS="-C target-feature=+crt-static"
           export CARGO_PROFILE_RELEASE_LTO=thin
+          export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4
           cargo build --release --locked --target "$TARGET" -p rowbridge-core --bin rowbridge-cli
           cargo build --release --locked --target "$TARGET" -p rowbridge-mcp --bin rowbridge-mcp
-          strip "target/$TARGET/release/rowbridge-cli" "target/$TARGET/release/rowbridge-mcp"
-          cp "target/$TARGET/release/rowbridge-cli" ./rowbridge-cli
-          cp "target/$TARGET/release/rowbridge-mcp" ./rowbridge-mcp
-          ./rowbridge-cli --version
-          ./rowbridge-mcp --version
+          strip "/tmp/target/$TARGET/release/rowbridge-cli" "/tmp/target/$TARGET/release/rowbridge-mcp"
+          cp "/tmp/target/$TARGET/release/rowbridge-cli" /src/dist-bin/rowbridge-cli
+          cp "/tmp/target/$TARGET/release/rowbridge-mcp" /src/dist-bin/rowbridge-mcp
+          chown "$HOST_UID:$HOST_GID" /src/dist-bin/rowbridge-cli /src/dist-bin/rowbridge-mcp
+          /src/dist-bin/rowbridge-cli --version
+          /src/dist-bin/rowbridge-mcp --version
+          EOF
+          file dist-bin/rowbridge-cli dist-bin/rowbridge-mcp
 
       - name: 打包 Linux tar.gz
         run: |
@@ -110,8 +121,8 @@ jobs:
           VER="${TAG#v}"
           STAGE="dist-linux/stage"
           mkdir -p "$STAGE" dist-release
-          cp ./rowbridge-cli "$STAGE/"
-          cp ./rowbridge-mcp "$STAGE/"
+          cp dist-bin/rowbridge-cli "$STAGE/"
+          cp dist-bin/rowbridge-mcp "$STAGE/"
           cp README.md docs/SERVER.md docs/MCP.md "$STAGE/"
           [ -f LICENSE ] && cp LICENSE "$STAGE/" || true
           tar -czf "dist-release/rowbridge_${VER}_linux_${{ matrix.arch }}.tar.gz" -C "$STAGE" .
@@ -151,9 +162,50 @@ jobs:
     needs: [build-linux]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          name: release-linux-amd64
+          path: dist-amd64
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-linux-arm64
+          path: dist-arm64
+
+      - name: 准备多架构 Docker 构建上下文（复用原生编译静态二进制）
+        id: meta
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ver=${VER}" >> "$GITHUB_OUTPUT"
+
+          mkdir -p docker-ctx/amd64 docker-ctx/arm64 tmp-amd64 tmp-arm64
+          tar -xzf dist-amd64/*.tar.gz -C tmp-amd64
+          tar -xzf dist-arm64/*.tar.gz -C tmp-arm64
+          cp tmp-amd64/rowbridge-cli tmp-amd64/rowbridge-mcp docker-ctx/amd64/
+          cp tmp-arm64/rowbridge-cli tmp-arm64/rowbridge-mcp docker-ctx/arm64/
+          chmod +x docker-ctx/amd64/* docker-ctx/arm64/*
+
+          cat > docker-ctx/Dockerfile <<'DOCKERFILE'
+          FROM alpine:3.21
+          ARG TARGETARCH
+          ARG VERSION=dev
+          LABEL org.opencontainers.image.source="https://github.com/life2you/rowbridge"
+          LABEL org.opencontainers.image.description="RowBridge headless MySQL sync CLI & MCP server"
+          LABEL org.opencontainers.image.version="${VERSION}"
+          RUN apk add --no-cache ca-certificates tzdata \
+           && mkdir -p /data /jobs \
+           && chmod 700 /data
+          COPY ${TARGETARCH}/rowbridge-cli /usr/local/bin/rowbridge-cli
+          COPY ${TARGETARCH}/rowbridge-mcp /usr/local/bin/rowbridge-mcp
+          ENV ROWBRIDGE_DATA_DIR=/data
+          ENV TZ=Asia/Shanghai
+          WORKDIR /data
+          VOLUME ["/data"]
+          ENTRYPOINT ["rowbridge-cli"]
+          CMD ["--help"]
+          DOCKERFILE
 
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
@@ -167,12 +219,13 @@ jobs:
       - name: 推送多架构 Docker 镜像（amd64 + arm64）
         uses: docker/build-push-action@v6
         with:
-          context: .
-          file: ./Dockerfile
+          context: ./docker-ctx
+          file: ./docker-ctx/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
+          build-args: |
+            VERSION=${{ steps.meta.outputs.ver }}
           tags: |
-            ghcr.io/life2you/rowbridge:${{ inputs.tag || github.ref_name }}
+            ghcr.io/life2you/rowbridge:${{ steps.meta.outputs.tag }}
+            ghcr.io/life2you/rowbridge:${{ steps.meta.outputs.ver }}
             ghcr.io/life2you/rowbridge:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
